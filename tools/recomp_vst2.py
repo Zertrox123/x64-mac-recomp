@@ -124,7 +124,7 @@ def build_vst2_au(
         os.path.join(RUNTIME_DIR, fn)
         for fn in (
             "runtime64.c", "dyn_x86_64.c", "libc64.c", "sdl2_64.c", "vulkan64.c", "opengl64.c",
-            "win32_64.c", "win32_seh.c", "win32_crt_extra.c", "win32_steam.c", "win32_eos.c", "win32_net.c",
+            "win32_64.c", "win32_seh.c", "win32_crt_extra.c", "win32_steam.c", "win32_eos.c", "win32_net.c", "win32_curl.c",
             "win32_gdi.c", "win32_audio.c", "win32_godot.c", "win32_ucrt.c", "win32_compat.c", "win32_schannel.c", "hostfxr_dotnet64.c",
             "cairo_pango64.c", "v8_jsc64.c", "mono_bridge64.c",
             "dxbc_msl.c", "dxil_msl.c", "d3d11_metal.m", "d3d12_metal.m", "win32_native_mac64.m",
@@ -159,7 +159,7 @@ def build_vst2_au(
             "-framework", "AudioToolbox", "-framework", "CoreAudio", "-framework", "CoreFoundation",
             "-framework", "Metal", "-framework", "QuartzCore", "-framework", "Foundation",
             "-framework", "CoreGraphics", "-framework", "CoreText", "-framework", "JavaScriptCore", "-framework", "Security",
-            "-lm", "-lpthread", "-ldl",
+            "-lcurl", "-lm", "-lpthread", "-ldl",
         ] + extra_ldflags
     )
     subprocess.check_call(link_cmd)

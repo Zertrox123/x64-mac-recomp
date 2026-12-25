@@ -57,7 +57,7 @@ For custom targets, invoke `tools/build64.py` and `tools/package_macos_app.py` d
 
 3. **Runtime and Graphics Bridges** (`runtime/`)
    - Core (`cpu64.h`, `runtime64.c`, `main64.c`, `dyn_x86_64.c`) handles exact-VA `mmap`, O(1) dispatch, SysV/Win64/x86-32 calling conventions, TLS/TEB/PEB, crash backtraces, and the dynamic x86-64 fallback interpreter for runtime/JIT code.
-   - Windows 64-bit / Engine bridges (`win64_abi.h`, `win32_64.c`, `win32_seh.c`, `win32_crt_extra.c`, `win32_ucrt.c`, `win32_compat.c`, `win32_gdi.c`, `win32_audio.c`, `win32_net.c`, `win32_schannel.c`, `win32_steam.c`, `win32_eos.c`, `win32_godot.c`, `hostfxr_dotnet64.c`, `mono_bridge64.c`, `vst2_au.c`, `cairo_pango64.c`, `v8_jsc64.c`).
+   - Windows 64-bit / Engine bridges (`win64_abi.h`, `win32_64.c`, `win32_seh.c`, `win32_crt_extra.c`, `win32_ucrt.c`, `win32_compat.c`, `win32_gdi.c`, `win32_audio.c`, `win32_net.c`, `win32_curl.c`, `win32_schannel.c`, `win32_steam.c`, `win32_eos.c`, `win32_godot.c`, `hostfxr_dotnet64.c`, `mono_bridge64.c`, `vst2_au.c`, `cairo_pango64.c`, `v8_jsc64.c`).
    - Windows 32-bit and legacy macOS 32-bit (`runtime32_shims.c`, `win32_ui32.c`, `ddraw32.c`, `d3d9_32.m`, `mac_legacy32.m`).
    - Graphics (`dxbc_msl.c`, `dxil_msl.c`, `d3d11_metal.m`, `d3d12_metal.m`, `d3d9_32.m`, `vulkan64.c`, `tools/gen_vulkan64.py`, `opengl64.c`, `tools/gen_opengl64.py`, `sdl2_64.c`, `libc64.c`).
 
