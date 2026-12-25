@@ -1523,8 +1523,7 @@ void rt_register_win32_ucrt(void) {
     REG("CreateDCW", w_u_ret1); REG("SetDeviceGammaRamp", w_u_ret1);
     REG("DragFinish", w_u_ret0); REG("DragQueryPoint", w_u_ret0);
     REG("VerQueryValueA", w_u_ret0);
-    REG("CreateFiber", w_u_ret1); REG("ConvertThreadToFiber", w_u_ret1);
-    REG("ConvertFiberToThread", w_u_ret1); REG("SwitchToFiber", w_u_ret0); REG("DeleteFiber", w_u_ret0);
+    /* Fibers: win32_compat.c */
     REG("CertFindCertificateInStore", w_u_ret0);
     REG("CertGetEnhancedKeyUsage", w_u_ret0);
     REG("CertGetIntendedKeyUsage", w_u_ret0); REG("CertGetNameStringA", w_u_ret0);

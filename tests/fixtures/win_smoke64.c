@@ -32,6 +32,44 @@ static DWORD win_worker(void *param) {
     return (TlsGetValue(ctx->tls_idx) == (void *)0xBEEF) ? 0 : 1;
 }
 
+/* Fibers: a coroutine that yields back to whoever switched to it. GetCurrentFiber()
+ * and GetFiberData() are inline TEB reads on Windows (gs:[0x20], then *fiber). */
+static void *read_cur_fiber(void) {
+    void *f;
+    __asm__ volatile("mov %%gs:0x20, %0" : "=r"(f));
+    return f;
+}
+
+typedef struct {
+    void   *caller;     /* fiber to switch back to */
+    void   *self;
+    int64_t steps;      /* bumped once per resume */
+    int64_t data_ok;    /* GetFiberData() matched every time */
+    int64_t stack_ok;   /* a local survived every switch */
+} FiberCtx;
+
+static void fiber_body(void *param) {
+    FiberCtx *fc = (FiberCtx *)param;
+    volatile int64_t local = 0x5EED;
+    for (;;) {
+        fc->steps++;
+        if (read_cur_fiber() == fc->self && *(void **)read_cur_fiber() == param) fc->data_ok++;
+        if (local == 0x5EED) fc->stack_ok++;
+        SwitchToFiber(fc->caller);
+    }
+}
+
+/* Resume a fiber that was suspended on the main thread from a second thread. */
+static DWORD fiber_thread(void *param) {
+    FiberCtx *fc = (FiberCtx *)param;
+    void *me = ConvertThreadToFiber((void *)0x77);
+    if (!me) return 1;
+    fc->caller = me;
+    SwitchToFiber(fc->self);
+    ConvertFiberToThread();
+    return 0;
+}
+
 static DWORD slow_worker(void *param) {
     Sleep(150);
     *(volatile DWORD *)param = 1;
@@ -145,8 +183,32 @@ int main(void) {
     CloseHandle(slow);
     if (OpenThread(0x00100000, 0, 0xFFFFFFF0u)) { printf("FAIL: OpenThread of no thread\n"); ExitProcess(14); }
 
-    printf("WIN_SMOKE64 PASS dll=%d sum6=%lld lerp=%.2f teb=0x%llx threads=%lld/%lld\n",
-           win_dll_attached(), s6, lr, (unsigned long long)teb, ctx.cs_sum, ctx.atomic_sum);
+    /* ConvertThreadToFiber + CreateFiber + SwitchToFiber ping-pong, then a resume on another thread */
+    FiberCtx fc;
+    memset(&fc, 0, sizeof(fc));
+    fc.caller = ConvertThreadToFiber((void *)0x42);
+    if (!fc.caller || read_cur_fiber() != fc.caller || *(void **)fc.caller != (void *)0x42) {
+        printf("FAIL: ConvertThreadToFiber\n"); ExitProcess(15);
+    }
+    fc.self = CreateFiber(0, fiber_body, &fc);
+    if (!fc.self) { printf("FAIL: CreateFiber\n"); ExitProcess(16); }
+    for (int i = 0; i < 3; i++) SwitchToFiber(fc.self);
+    if (read_cur_fiber() != fc.caller) { printf("FAIL: back on the main fiber\n"); ExitProcess(17); }
+    void *main_fiber = fc.caller;
+    HANDLE ft = CreateThread(NULL, 0, fiber_thread, &fc, 0, NULL);
+    if (!ft || WaitForSingleObject(ft, INFINITE) != 0) { printf("FAIL: fiber thread\n"); ExitProcess(18); }
+    CloseHandle(ft);
+    fc.caller = main_fiber;
+    SwitchToFiber(fc.self);
+    DeleteFiber(fc.self);
+    if (!ConvertFiberToThread() || read_cur_fiber() != NULL) { printf("FAIL: ConvertFiberToThread\n"); ExitProcess(19); }
+    if (fc.steps != 5 || fc.data_ok != 5 || fc.stack_ok != 5) {
+        printf("FAIL: fibers steps=%lld data=%lld stack=%lld\n", fc.steps, fc.data_ok, fc.stack_ok);
+        ExitProcess(20);
+    }
+
+    printf("WIN_SMOKE64 PASS dll=%d sum6=%lld lerp=%.2f teb=0x%llx threads=%lld/%lld fibers=%lld\n",
+           win_dll_attached(), s6, lr, (unsigned long long)teb, ctx.cs_sum, ctx.atomic_sum, fc.steps);
     ExitProcess(0);
     return 0;
 }
