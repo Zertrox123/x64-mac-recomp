@@ -1472,6 +1472,23 @@ def lift_sse(insn: Insn) -> Optional[str]:
             f"for (int _i=0; _i<8; _i++) {{ int32_t _v = (int32_t)_a.b[2*_i]*(int32_t)_b.sb[2*_i] + (int32_t)_a.b[2*_i+1]*(int32_t)_b.sb[2*_i+1]; "
             f"_r.sw[_i] = (int16_t)(_v > 32767 ? 32767 : (_v < -32768 ? -32768 : _v)); }} {d} = _r; }}"
         )
+    if m in ("pmulhrsw", "psignb", "psignw", "psignd") and ops[0] in REG_INFO and REG_INFO[ops[0]][2] == "mm":
+        # MMX forms: c->mm[] is uint64_t, so work on the low quadword of an Xmm128 (as pmaddubsw does).
+        dn = REG_INFO[ops[0]][0]
+        sv = f"c->{REG_INFO[ops[1]][0]}" if ops[1] in REG_INFO else f"R64({parse_mem(ops[1], nr)[1]})"
+        if m == "pmulhrsw":
+            return (
+                f"{{ Xmm128 _a = {{0}}, _b = {{0}}, _r = {{0}}; _a.q[0] = c->{dn}; _b.q[0] = {sv}; "
+                f"for (int _i=0; _i<4; _i++) _r.sw[_i] = (int16_t)((((int32_t)_a.sw[_i] * (int32_t)_b.sw[_i]) + 0x4000) >> 15); "
+                f"c->{dn} = _r.q[0]; }}"
+            )
+        sfld, ufld, utype, cnt = {"psignb": ("sb", "b", "uint8_t", 8), "psignw": ("sw", "w", "uint16_t", 4),
+                                  "psignd": ("sd", "d", "uint32_t", 2)}[m]
+        return (
+            f"{{ Xmm128 _a = {{0}}, _s = {{0}}, _r = {{0}}; _a.q[0] = c->{dn}; _s.q[0] = {sv}; "
+            f"for (int _i=0; _i<{cnt}; _i++) {{ if (_s.{sfld}[_i] < 0) _r.{ufld}[_i] = ({utype})(0U - (uint32_t)_a.{ufld}[_i]); "
+            f"else if (_s.{sfld}[_i] != 0) _r.{ufld}[_i] = _a.{ufld}[_i]; }} c->{dn} = _r.q[0]; }}"
+        )
     if m == "pmulhrsw":
         d = f"c->{REG_INFO[ops[0]][0]}"
         return (
