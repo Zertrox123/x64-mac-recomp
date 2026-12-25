@@ -127,7 +127,7 @@ def build_vst2_au(
             "win32_64.c", "win32_seh.c", "win32_crt_extra.c", "win32_steam.c", "win32_eos.c", "win32_net.c",
             "win32_gdi.c", "win32_audio.c", "win32_godot.c", "win32_ucrt.c", "win32_compat.c", "win32_schannel.c", "hostfxr_dotnet64.c",
             "cairo_pango64.c", "v8_jsc64.c", "mono_bridge64.c",
-            "dxbc_msl.c", "dxil_msl.c", "d3d11_metal.m", "d3d12_metal.m", "win32_native_mac64.m",
+            "dxbc_msl.c", "dxil_msl.c", "d3dcompiler_reflect.c", "d3d11_metal.m", "d3d12_metal.m", "win32_native_mac64.m",
             "vst2_au.c",
         )
     ]
