@@ -10,6 +10,7 @@ switch tables, atomics, string ops, and SSE/SSE2/SSE4.1 instructions to C.
 from __future__ import annotations
 
 import argparse
+import bisect
 import concurrent.futures
 import json
 import os
@@ -194,6 +195,60 @@ def _parse_capstone_line(line: str) -> Optional[Insn]:
         ops = op_str.split(", ") if ", " in op_str else [op_str]
         text = f"{raw_mnem} {op_str}"
     return Insn(addr, size, text, prefix, mnem, ops)
+
+
+_PRUNE_JT_DISP_RE = re.compile(
+    r"\[[^\]]*\+\s*(?:[248]\s*\*\s*[a-z0-9]+|[a-z0-9]+\s*\*\s*[248])\s*\+\s*(0x[0-9a-fA-F]+)\s*\]",
+    re.IGNORECASE,
+)
+_PRUNE_JT_TERMINATORS = frozenset(("int3", "ud2", "ret", "jmp"))
+
+
+def _prune_inline_jump_tables(funcs: List[LiftedFunc], base: int, is_pe: bool) -> List[LiftedFunc]:
+    """Cut functions at inline PE 32-bit RVA jump tables that another function references.
+
+    build_funcs cuts a function at a table its own `mov r, [base + idx*4 + RVA]` names, but only
+    when the table lies inside that function. MSVC may place a switch table after a short stub that
+    follows an int3 (the stub becomes its own root), so the table belongs to a different function and
+    its bytes would be lifted as instructions of the stub. Collect every table address referenced
+    by a mov/movsxd/movzx with an indirect `jmp` within 5 instructions, then truncate the function
+    that covers each address, provided a terminator (ignoring nops) precedes the table."""
+    if not is_pe or not funcs:
+        return funcs
+    jt_vas: Set[int] = set()
+    for fn in funcs:
+        insns = fn.insns
+        for i, ins in enumerate(insns):
+            if ins.mnemonic not in ("mov", "movsxd", "movzx") or len(ins.ops) != 2 or "rip" in ins.ops[1]:
+                continue
+            m = _PRUNE_JT_DISP_RE.search(ins.ops[1])
+            if m and any(
+                n.mnemonic == "jmp" and len(n.ops) == 1 and parse_imm(n.ops[0]) is None
+                for n in insns[i + 1 : i + 6]
+            ):
+                jt_vas.add(base + int(m.group(1), 16))
+    if not jt_vas:
+        return funcs
+    sorted_jts = sorted(jt_vas)
+    for fn in funcs:
+        insns = fn.insns
+        if len(insns) < 2:
+            continue
+        pos = bisect.bisect_right(sorted_jts, insns[0].addr)
+        last_end = insns[-1].next_addr
+        while pos < len(sorted_jts) and sorted_jts[pos] < last_end:
+            jt_va = sorted_jts[pos]
+            pos += 1
+            cut = next((k for k, n in enumerate(insns) if n.next_addr > jt_va), None)
+            if not cut:
+                continue
+            prev = cut - 1
+            while prev >= 0 and insns[prev].mnemonic == "nop":
+                prev -= 1
+            if prev >= 0 and insns[prev].mnemonic in _PRUNE_JT_TERMINATORS:
+                fn.insns = insns[:cut]
+                break
+    return funcs
 
 
 def disassemble_module(
@@ -586,7 +641,7 @@ def disassemble_module(
         if not added:
             break
         funcs = build_funcs(root_set, base_roots)
-    return funcs
+    return _prune_inline_jump_tables(funcs, base, is_pe)
 
 
 def parse_imm(s: str) -> Optional[int]:
