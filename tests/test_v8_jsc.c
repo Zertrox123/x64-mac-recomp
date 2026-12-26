@@ -1013,6 +1013,34 @@ int main(void) {
     assert(strstr(tr.msl_source, "_dxbc_pcf(_scmp[0], ((r0).z), t20, s0, ") != NULL);
     free(tr.msl_source);
 
+    /* 10d. DXBC fmt_dst_lane (indexable temp x0[0]) + 3-index operand skipping. */
+    uint32_t cs3_toks[] = {
+        0x00050050U, 0U,
+        (4U << 24) | 105U, 0U, 2U, 4U, /* DCL_INDEXABLE_TEMP x0[2], 4 */
+        (4U << 24) | 155U, 1U, 1U, 1U, /* DCL_THREAD_GROUP 1,1,1 */
+        (12U << 24) | 138U,
+            0x00203032U, 0U, 0U,        /* x0[0].xy */
+            0x0030000AU, 0U, 99U, 77U,  /* 3-index r0.x (extra idx 77 must be consumed) */
+            0x0010001AU, 2U,            /* r2.y */
+            0x0010002AU, 3U,            /* r3.z */
+        (1U << 24) | 62U /* ret */
+    };
+    cs3_toks[1] = (uint32_t)(sizeof(cs3_toks) / 4);
+    uint8_t cs3_dxbc[256];
+    memset(cs3_dxbc, 0, sizeof(cs3_dxbc));
+    memcpy(cs3_dxbc, "DXBC", 4);
+    W32((uint64_t)(uintptr_t)cs3_dxbc + 28, 1);
+    W32((uint64_t)(uintptr_t)cs3_dxbc + 32, 36);
+    memcpy(cs3_dxbc + 36, "SHEX", 4);
+    W32((uint64_t)(uintptr_t)cs3_dxbc + 40, (uint32_t)sizeof(cs3_toks));
+    memcpy(cs3_dxbc + 44, cs3_toks, sizeof(cs3_toks));
+    assert(dxbc_to_msl(cs3_dxbc, 44 + sizeof(cs3_toks), &tr) == 0 && tr.msl_source != NULL);
+    assert(strstr(tr.msl_source, "x0[0].x = _t.x;") != NULL);
+    assert(strstr(tr.msl_source, "x0[0].y = _t.y;") != NULL);
+    assert(strstr(tr.msl_source, "((r2).y)") != NULL);
+    assert(strstr(tr.msl_source, "((r3).z)") != NULL);
+    free(tr.msl_source);
+
     /* 11. Dynamic x86_64 thunk fallback, VEH + RtlCaptureContext, POSIX DNS, thread cleanup, CRC32C */
     uint8_t thunk1[32] = {
         0x48, 0x83, 0xE9, 0x10, /* sub rcx, 0x10 */

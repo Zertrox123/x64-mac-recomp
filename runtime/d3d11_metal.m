@@ -203,7 +203,7 @@ typedef struct {
 
 typedef struct {
     ComBase    base;
-    LayoutElem elems[16];
+    LayoutElem elems[32];
     int        num_elems;
 } D3D11InputLayoutObj;
 
@@ -268,7 +268,7 @@ typedef struct {
     MTLPixelFormat       color_fmts[8];
     int                  num_rts;
     MTLPixelFormat       depth_fmt;
-    uint32_t             vb_strides[8];
+    uint32_t             vb_strides[16];
     int                  layer_mode; /* 0 none, 1 slice from the instance id, 2.. slice written by the vertex shader */
     id<MTLRenderPipelineState> pso;
 } PsoCacheEntry;
@@ -282,8 +282,9 @@ struct D3D11DeviceObj {
     id<MTLBuffer>      zero_vb;
     id<MTLBuffer>      uav_ctr_buf;
     D3D11ContextObj   *imm_ctx;
-    PsoCacheEntry      pso_cache[512];
+    PsoCacheEntry     *pso_cache;
     int                pso_count;
+    int                pso_cap;
 };
 
 extern void win32_set_backbuffer_size(int w, int h);
@@ -445,6 +446,8 @@ static MTLPixelFormat dxgi_to_mtl_pixel(uint32_t fmt) {
         case 99:                   return MTLPixelFormatBC7_RGBAUnorm_sRGB;
         case 19: case 20: case 44: case 45: return MTLPixelFormatDepth32Float_Stencil8;
         case 67:                   return MTLPixelFormatRGB9E5Float;
+        case 85:                   return MTLPixelFormatB5G6R5Unorm;
+        case 86:                   return MTLPixelFormatBGR5A1Unorm; /* 115 (B4G4R4A4) differs from Metal ABGR4 channel order */
         case 40:                   return MTLPixelFormatDepth32Float;
         case 55:                   return MTLPixelFormatDepth16Unorm; /* the unit of a depth bias depends on the format */
         case 5:  case 6:  case 7:  case 8:  return MTLPixelFormatInvalid; /* RGB32 has no Metal pixel format */
@@ -1278,7 +1281,7 @@ static void dev_CreateInputLayout(CPU64 *c, void *ud) {
     il->base.lpVtbl = g_vt_generic;
     il->base.kind = COM_INPUT_LAYOUT;
     il->base.refcount = 1;
-    if (count > 16) count = 16;
+    if (count > 32) count = 32;
     il->num_elems = (int)count;
     uint32_t auto_off = 0;
     for (uint32_t i = 0; i < count; i++) {
@@ -1693,6 +1696,16 @@ static void dev_CreateSamplerState(CPU64 *c, void *ud) {
             sd.sAddressMode = d3d_to_mtl_addr(au);
             sd.tAddressMode = d3d_to_mtl_addr(av);
             sd.rAddressMode = d3d_to_mtl_addr(aw);
+            if (au == 4 || av == 4 || aw == 4) {
+                float br = 0.0f, bg = 0.0f, bb = 0.0f, ba = 0.0f;
+                memcpy(&br, (const void *)(uintptr_t)(desc_va + 28), 4);
+                memcpy(&bg, (const void *)(uintptr_t)(desc_va + 32), 4);
+                memcpy(&bb, (const void *)(uintptr_t)(desc_va + 36), 4);
+                memcpy(&ba, (const void *)(uintptr_t)(desc_va + 40), 4);
+                sd.borderColor = (ba < 0.5f) ? MTLSamplerBorderColorTransparentBlack
+                               : ((br + bg + bb > 1.5f) ? MTLSamplerBorderColorOpaqueWhite
+                                                        : MTLSamplerBorderColorOpaqueBlack);
+            }
         } else {
             smp->cmp_func = 4U;
             sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -2545,7 +2558,21 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
                 }
                 return;
             }
-            if (ctx->dev->pso_count < 512) {
+            if (ctx->dev->pso_count >= ctx->dev->pso_cap) {
+                int ncap = ctx->dev->pso_cap ? ctx->dev->pso_cap * 2 : 512;
+                PsoCacheEntry *nb = (PsoCacheEntry *)calloc((size_t)ncap, sizeof(PsoCacheEntry));
+                if (nb) {
+                    /* ARC-safe copy: retain into new array and clear old strong refs before free. */
+                    for (int i = 0; i < ctx->dev->pso_count; i++) {
+                        nb[i] = ctx->dev->pso_cache[i];
+                        ctx->dev->pso_cache[i].pso = nil;
+                    }
+                    free(ctx->dev->pso_cache);
+                    ctx->dev->pso_cache = nb;
+                    ctx->dev->pso_cap = ncap;
+                }
+            }
+            if (ctx->dev->pso_count < ctx->dev->pso_cap) {
                 PsoCacheEntry *e = &ctx->dev->pso_cache[ctx->dev->pso_count++];
                 e->vs = ctx->vs; e->ps = ctx->ps; e->layout = ctx->layout; e->blend = ctx->blend_state;
                 e->num_rts = nrt; memcpy(e->color_fmts, cfmts, sizeof(cfmts)); e->depth_fmt = dfmt;
@@ -3248,7 +3275,7 @@ static void ctx_Map(CPU64 *c, void *ud) {
         return;
     }
     if (res->kind == COM_TEXTURE2D) {
-        if (ctx && (map_type == 1 || map_type == 3)) ctx_flush_gpu(ctx, 1);
+        if (ctx && (map_type == 1 || map_type == 2 || map_type == 3 || map_type == 5)) ctx_flush_gpu(ctx, 1);
         D3D11Texture2DObj *t = (D3D11Texture2DObj *)res;
         uint32_t mips = t->mip_levels ? t->mip_levels : 1;
         uint32_t mip = subres % mips, slice = subres / mips;
@@ -3268,7 +3295,8 @@ static void ctx_Map(CPU64 *c, void *ud) {
         t->mapped_slice = slice;
         t->mapped_pitch = row_pitch;
         t->mapped_maptype = map_type;
-        if ((map_type == 1 || map_type == 3) && !dxgi_is_depth(t->dxgi_fmt) && t->mtl_tex) {
+        if ((map_type == 1 || map_type == 2 || map_type == 3 || map_type == 5) && !dxgi_is_depth(t->dxgi_fmt) && t->mtl_tex &&
+            t->mtl_tex.storageMode != MTLStorageModePrivate) {
             [t->mtl_tex getBytes:t->mapped_cpu bytesPerRow:row_pitch bytesPerImage:vol ? slice_bytes : 0
                       fromRegion:MTLRegionMake3D(0, 0, 0, mw, mh, md) mipmapLevel:mip slice:slice];
         }

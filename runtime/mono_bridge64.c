@@ -1365,8 +1365,14 @@ static void m_class_set_userdata(CPU64 *c, void *ud) {
         if (g_mono_ud[idx].klass == c->rcx || g_mono_ud[idx].klass == 0) {
             g_mono_ud[idx].klass = c->rcx;
             g_mono_ud[idx].data = c->rdx;
-            break;
+            pthread_mutex_unlock(&g_mono_mu);
+            return;
         }
+    }
+    static int s_ud_full_warned = 0;
+    if (!s_ud_full_warned) {
+        s_ud_full_warned = 1;
+        fprintf(stderr, "mono_bridge64: class userdata table full (%u entries)\n", (unsigned)MONO_UD_CAP);
     }
     pthread_mutex_unlock(&g_mono_mu);
 }
