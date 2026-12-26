@@ -18,7 +18,7 @@ Requires macOS on Apple Silicon (M1–M4). Choose one method:
 
 2. **Standalone app (no Homebrew needed)**
 
-   Download `x64-mac-recomp-v1.0.1-arm64.dmg` (or `.pkg`/`.zip`) from the [latest release](https://github.com/Zertrox123/x64-mac-recomp/releases/latest) and drag `x64-mac-recomp.app` into `/Applications`.
+   Download `x64-mac-recomp-v1.0.2-arm64.dmg` (or `.pkg`/`.zip`) from the [latest release](https://github.com/Zertrox123/x64-mac-recomp/releases/latest) and drag `x64-mac-recomp.app` into `/Applications`.
 
    Because the app is ad-hoc signed, if Gatekeeper blocks the first launch, run `xattr -cr /Applications/x64-mac-recomp.app` or right-click and choose **Open**.
 
