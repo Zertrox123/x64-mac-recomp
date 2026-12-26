@@ -1041,6 +1041,73 @@ int main(void) {
     assert(strstr(tr.msl_source, "((r3).z)") != NULL);
     free(tr.msl_source);
 
+    /* 10e. DXBC SM5: NOP, SAMPLE_POS, SAMPLE_INFO_uint, BUFINFO (_buf_sz), undeclared u5 raw ld/store guards. */
+    uint32_t cs4_toks[] = {
+        0x00050050U, 0U,
+        (4U << 24) | 162U, 0x00107000U, 0U, 16U,                         /* DCL_RESOURCE_STRUCTURED t0, stride=16 */
+        (3U << 24) | 157U, 0x0011E000U, 0U,                              /* DCL_UAV_RAW u0 */
+        (4U << 24) | 155U, 1U, 1U, 1U,                                   /* DCL_THREAD_GROUP 1,1,1 */
+        (1U << 24) | 58U,                                                /* nop */
+        (7U << 24) | 110U, 0x00100032U, 0U, 0x00107E46U, 0U, 0x0010000AU, 0U, /* sample_pos r0.xy, t0.xyzw, r0.x */
+        (5U << 24) | 111U | (1U << 11), 0x00100012U, 0U, 0x0010700AU, 0U,/* sample_info_uint r0.x, t0.x */
+        (5U << 24) | 191U, 0x00100012U, 0U, 0x0010700AU, 0U,             /* bufinfo r0.x, t0.x */
+        (5U << 24) | 191U, 0x00100022U, 0U, 0x0011E00AU, 0U,             /* bufinfo r0.y, u0.x */
+        (7U << 24) | 165U, 0x00100012U, 0U, 0x0010000AU, 0U, 0x0011E00AU, 5U, /* ld_raw r0.x, r0.x, u5.x */
+        (7U << 24) | 166U, 0x0011E012U, 5U, 0x0010000AU, 0U, 0x0010000AU, 0U, /* store_raw u5.x, r0.x, r0.x */
+        (1U << 24) | 62U                                                 /* ret */
+    };
+    cs4_toks[1] = (uint32_t)(sizeof(cs4_toks) / 4);
+    uint8_t cs4_dxbc[256];
+    memset(cs4_dxbc, 0, sizeof(cs4_dxbc));
+    memcpy(cs4_dxbc, "DXBC", 4);
+    W32((uint64_t)(uintptr_t)cs4_dxbc + 28, 1);
+    W32((uint64_t)(uintptr_t)cs4_dxbc + 32, 36);
+    memcpy(cs4_dxbc + 36, "SHEX", 4);
+    W32((uint64_t)(uintptr_t)cs4_dxbc + 40, (uint32_t)sizeof(cs4_toks));
+    memcpy(cs4_dxbc + 44, cs4_toks, sizeof(cs4_toks));
+    assert(dxbc_to_msl(cs4_dxbc, 44 + sizeof(cs4_toks), &tr) == 0 && tr.msl_source != NULL);
+    assert(tr.uses_bufinfo == 1 && tr.bufinfo_slot != 0xFF);
+    assert(strstr(tr.msl_source, "constant uint *_buf_sz") != NULL);
+    assert(strstr(tr.msl_source, "_buf_sz[0u]") != NULL);
+    assert(strstr(tr.msl_source, "_buf_sz[32u]") != NULL);
+    assert(strstr(tr.msl_source, "uint4(1u, 0u, 0u, 0u)") != NULL);
+    assert(strstr(tr.msl_source, "u5[") == NULL);
+    free(tr.msl_source);
+
+    /* 10f. Real waitable timers (CreateWaitableTimerExW / SetWaitableTimer / WaitForSingleObject / CancelWaitableTimer). */
+    void *tm_ud = NULL;
+    RTShimFn fn_cwt = rt_find_shim("CreateWaitableTimerExW", &tm_ud);
+    RTShimFn fn_swt = rt_find_shim("SetWaitableTimer", &tm_ud);
+    RTShimFn fn_can = rt_find_shim("CancelWaitableTimer", &tm_ud);
+    RTShimFn fn_wfs = rt_find_shim("WaitForSingleObject", &tm_ud);
+    RTShimFn fn_cls = rt_find_shim("CloseHandle", &tm_ud);
+    assert(fn_cwt && fn_swt && fn_can && fn_wfs && fn_cls);
+    g_cpu.rcx = 0; g_cpu.rdx = 0; g_cpu.r8 = 0; g_cpu.r9 = 0; /* auto-reset timer */
+    fn_cwt(&g_cpu, NULL);
+    uint64_t h_tm = g_cpu.rax;
+    assert(h_tm != 0 && h_tm != 1 && h_tm != ~0ULL && (h_tm & 3ULL) == 0);
+    int64_t rel_due = -200000LL; /* 20ms relative */
+    g_cpu.rcx = h_tm; g_cpu.rdx = (uint64_t)(uintptr_t)&rel_due; g_cpu.r8 = 0;
+    fn_swt(&g_cpu, NULL);
+    assert(g_cpu.rax == 1);
+    g_cpu.rcx = h_tm; g_cpu.rdx = 0; /* not due yet */
+    fn_wfs(&g_cpu, NULL);
+    assert(g_cpu.rax == 0x102);
+    g_cpu.rcx = h_tm; g_cpu.rdx = 2000; /* wait until fired */
+    fn_wfs(&g_cpu, NULL);
+    assert(g_cpu.rax == 0);
+    g_cpu.rcx = h_tm; g_cpu.rdx = 0; /* auto-reset cleared signal */
+    fn_wfs(&g_cpu, NULL);
+    assert(g_cpu.rax == 0x102);
+    rel_due = -5000000LL; /* 500ms, cancel before firing */
+    g_cpu.rcx = h_tm; g_cpu.rdx = (uint64_t)(uintptr_t)&rel_due; g_cpu.r8 = 0;
+    fn_swt(&g_cpu, NULL);
+    g_cpu.rcx = h_tm; fn_can(&g_cpu, NULL);
+    assert(g_cpu.rax == 1);
+    g_cpu.rcx = h_tm; g_cpu.rdx = 15; fn_wfs(&g_cpu, NULL);
+    assert(g_cpu.rax == 0x102);
+    g_cpu.rcx = h_tm; fn_cls(&g_cpu, NULL);
+
     /* 11. Dynamic x86_64 thunk fallback, VEH + RtlCaptureContext, POSIX DNS, thread cleanup, CRC32C */
     uint8_t thunk1[32] = {
         0x48, 0x83, 0xE9, 0x10, /* sub rcx, 0x10 */

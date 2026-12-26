@@ -21,6 +21,8 @@ typedef struct {
     uint8_t     uav_ctr_slot; /* Metal buffer slot for _uctr, or 0xFF if unused */
     int         uses_cmp_samp; /* 1 if shader uses SAMPLE_C / SAMPLE_C_LZ / GATHER4_C */
     uint8_t     cmp_samp_slot; /* Metal buffer slot for _scmp[16], or 0xFF if unused */
+    int         uses_bufinfo; /* 1 if shader uses BUFINFO */
+    uint8_t     bufinfo_slot; /* Metal buffer slot for _buf_sz[40], or 0xFF if unused */
     int         vs_writes_layer; /* 1 if the vertex shader outputs SV_RenderTargetArrayIndex */
     int         ps_discards;    /* 1 if the pixel shader can discard: it matters even without a colour target */
     int         ps_writes_depth; /* operand type of the depth output (12 any, 38 >=, 39 <=), or 0 */

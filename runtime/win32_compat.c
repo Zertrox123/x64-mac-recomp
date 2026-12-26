@@ -3256,7 +3256,6 @@ void rt_register_win32_compat(void) {
     REG("FlushConsoleInputBuffer", w_c_ret1); REG("PeekConsoleInputW", w_c_ret0);
     REG("EnumResourceLanguagesA", w_c_ret0); REG("EnumSystemLocalesA", w_c_ret0);
     REG("FindFirstVolumeW", w_c_ret_inv); REG("FindNextVolumeW", w_c_ret0); REG("FindVolumeClose", w_c_ret1);
-    REG("CreateWaitableTimerW", w_c_ret1); REG("CancelWaitableTimer", w_c_ret1);
     REG("CreateTimerQueue", w_c_ret1); REG("CreateTimerQueueTimer", w_c_ret0);
     REG("ChangeTimerQueueTimer", w_c_ret0); REG("DeleteTimerQueueTimer", w_c_ret1);
     REG("CreateThreadpoolTimer", w_c_ret0); REG("CloseThreadpoolTimer", w_c_ret0);
@@ -3368,9 +3367,6 @@ void rt_register_win32_compat(void) {
     REG("ConvertFiberToThread", w_ConvertFiberToThread);
     REG("GetQueuedCompletionStatusEx", w_GetQueuedCompletionStatusEx);
     REG("GetOverlappedResultEx", w_c_ret1);
-    REG("CreateWaitableTimerExW", w_c_ret1);
-    REG("CreateWaitableTimerExA", w_c_ret1);
-    REG("SetWaitableTimerEx", w_c_ret1);
 
     /* Modern MSVC C++17/20 Concurrency & std::atomic::wait */
     REG("__std_atomic_wait_direct", w_std_atomic_wait);

@@ -3483,7 +3483,6 @@ void rt_register_win32_extra(void) {
     REG("CreateIoCompletionPort", w_CreateIoCompletionPort);
     REG("GetQueuedCompletionStatus", w_GetQueuedCompletionStatus);
     REG("PostQueuedCompletionStatus", w_ret_1);
-    REG("CreateWaitableTimerA", w_CreateMutexA); REG("SetWaitableTimer", w_ret_1);
     REG("CancelIo", w_ret_1); REG("QueueUserAPC", w_ret_1);
     REG("ReadDirectoryChangesW", w_ret_0);
     REG("GetComputerNameExW", w_GetComputerNameExW);

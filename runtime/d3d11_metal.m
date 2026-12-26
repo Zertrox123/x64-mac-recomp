@@ -168,6 +168,9 @@ typedef struct {
 typedef struct {
     ComBase            base;
     D3D11Texture2DObj *tex;
+    id<MTLTexture>     mtl_view;
+    uint32_t           mip_slice;
+    uint32_t           first_slice;
 } D3D11DSVObj;
 
 typedef struct {
@@ -258,6 +261,8 @@ struct D3D11ContextObj {
     NSUInteger                  enc_layers;
     int                         enc_nrt;
     D3D11Texture2DObj          *enc_dt;
+    uint32_t                    enc_dt_mip;
+    uint32_t                    enc_dt_slice;
 };
 
 typedef struct {
@@ -722,6 +727,7 @@ static int32_t com_release_obj(ComBase *b) {
             ctx_unbind_object(b);
             D3D11Texture2DObj *t = v->tex;
             v->tex = NULL;
+            MTL_DROP(v->mtl_view);
             free(v);
             if (t) com_release_obj(&t->base);
             break;
@@ -1633,9 +1639,15 @@ static id<MTLTexture> srv_get_texbuf(D3D11DeviceObj *dev, D3D11SRVObj *srv) {
     return tb;
 }
 
+static id<MTLTexture> dsv_mtl_tex(D3D11DSVObj *dsv) {
+    if (!dsv) return nil;
+    return dsv->mtl_view ? dsv->mtl_view : (dsv->tex ? dsv->tex->mtl_tex : nil);
+}
+
 static void dev_CreateDepthStencilView(CPU64 *c, void *ud) {
     (void)ud;
     ComBase *res = (ComBase *)(uintptr_t)c->rdx;
+    uint64_t desc_va = c->r8;
     uint64_t out_va = c->r9;
     if (!out_va) { c->rax = E_INVALIDARG_H; return; }
     D3D11DSVObj *dsv = (D3D11DSVObj *)calloc(1, sizeof(D3D11DSVObj));
@@ -1643,8 +1655,47 @@ static void dev_CreateDepthStencilView(CPU64 *c, void *ud) {
     dsv->base.kind = COM_DSV;
     dsv->base.refcount = 1;
     if (res && res->kind == COM_TEXTURE2D) {
-        dsv->tex = (D3D11Texture2DObj *)res;
+        D3D11Texture2DObj *tex = (D3D11Texture2DObj *)res;
+        dsv->tex = tex;
         com_addref_obj(res);
+        if (desc_va && tex->mtl_tex) {
+            uint32_t dim = R32(desc_va + 4);
+            NSUInteger total_mips = tex->mtl_tex.mipmapLevelCount ? tex->mtl_tex.mipmapLevelCount : 1;
+            MTLTextureType cur = tex->mtl_tex.textureType;
+            NSUInteger total_slices = (cur == MTLTextureTypeCube) ? 6 :
+                                      (cur == MTLTextureTypeCubeArray ? tex->mtl_tex.arrayLength * 6 :
+                                      (cur == MTLTextureType3D ? 1 : tex->mtl_tex.arrayLength));
+            if (total_slices == 0) total_slices = 1;
+            uint32_t mip0 = 0, sl0 = 0, sl_cnt = (uint32_t)total_slices;
+            if (dim == 1 || dim == 2 || dim == 3 || dim == 4) {
+                uint32_t rm = R32(desc_va + 12);
+                if (rm < total_mips) mip0 = rm;
+            }
+            if (dim == 2 || dim == 4) {
+                uint32_t s0 = R32(desc_va + 16), sc = R32(desc_va + 20);
+                if (s0 < total_slices) sl0 = s0;
+                if (sc != 0 && sc != 0xFFFFFFFFU && sc <= total_slices - sl0) sl_cnt = sc;
+                else sl_cnt = (uint32_t)(total_slices - sl0);
+            } else if (dim == 6) {
+                uint32_t s0 = R32(desc_va + 12), sc = R32(desc_va + 16);
+                if (s0 < total_slices) sl0 = s0;
+                if (sc != 0 && sc != 0xFFFFFFFFU && sc <= total_slices - sl0) sl_cnt = sc;
+                else sl_cnt = (uint32_t)(total_slices - sl0);
+            }
+            dsv->mip_slice = mip0;
+            dsv->first_slice = sl0;
+            if (mip0 > 0 || total_mips > 1 || sl0 > 0 || sl_cnt != total_slices) {
+                MTLTextureType vtype = cur;
+                if ((cur == MTLTextureTypeCube || cur == MTLTextureTypeCubeArray) && (sl_cnt % 6) != 0)
+                    vtype = (sl_cnt == 1) ? MTLTextureType2D : MTLTextureType2DArray;
+                else if (cur == MTLTextureType2DArray && sl_cnt == 1)
+                    vtype = MTLTextureType2D;
+                dsv->mtl_view = [tex->mtl_tex newTextureViewWithPixelFormat:tex->mtl_fmt
+                                                               textureType:vtype
+                                                                    levels:NSMakeRange(mip0, 1)
+                                                                    slices:NSMakeRange(sl0, sl_cnt)];
+            }
+        }
     }
     W64(out_va, (uint64_t)(uintptr_t)dsv);
     c->rax = S_OK_HR;
@@ -2179,29 +2230,197 @@ static void ctx_ClearRenderTargetView(CPU64 *c, void *ud) {
     d3d11_unlock();
 }
 
+static void d3d11_fill_bufinfo(D3D11SRVObj *const srvs[32], D3D11SRVObj *const uavs[8], uint32_t out[40]) {
+    memset(out, 0, 40 * sizeof(uint32_t));
+    for (int i = 0; i < 32; i++) {
+        D3D11SRVObj *s = srvs[i];
+        if (!s || !s->buf) continue;
+        if (s->buf_num_elems) out[i] = s->buf_num_elems;
+        else if (s->buf->structure_stride) out[i] = s->buf->byte_width / s->buf->structure_stride;
+        else out[i] = s->buf->byte_width;
+    }
+    for (int i = 0; i < 8; i++) {
+        D3D11SRVObj *u = uavs ? uavs[i] : NULL;
+        if (!u || !u->buf) continue;
+        if (u->buf_num_elems) out[32 + i] = u->buf_num_elems;
+        else if (u->buf->structure_stride) out[32 + i] = u->buf->byte_width / u->buf->structure_stride;
+        else out[32 + i] = u->buf->byte_width;
+    }
+}
+
+static void ctx_clear_uav_common(CPU64 *c, int is_float) {
+    D3D11ContextObj *ctx = (D3D11ContextObj *)(uintptr_t)c->rcx;
+    ComBase *b = (ComBase *)(uintptr_t)c->rdx;
+    uint64_t val_va = c->r8;
+    if (!ctx || !b || b->kind != COM_UAV || !val_va) return;
+    D3D11SRVObj *u = (D3D11SRVObj *)b;
+    uint32_t uv[4];
+    float fv[4];
+    memcpy(uv, (const void *)(uintptr_t)val_va, 16);
+    memcpy(fv, (const void *)(uintptr_t)val_va, 16);
+    d3d11_lock();
+    if (u->buf && u->buf->mtl_buf) {
+        ctx_flush_gpu(ctx, 1);
+        uint8_t *dst = (uint8_t *)[u->buf->mtl_buf contents];
+        uint32_t len = u->buf->byte_width;
+        uint32_t bpp = u->buf_dxgi_fmt ? dxgi_bpp(u->buf_dxgi_fmt) : 4U;
+        uint32_t off = u->buf_dxgi_fmt ? (u->buf_first_elem * bpp) : 0U;
+        if (u->buf_dxgi_fmt && u->buf_num_elems) {
+            uint64_t end64 = (uint64_t)off + (uint64_t)u->buf_num_elems * bpp;
+            if (end64 < len) len = (uint32_t)end64;
+        }
+        if (off < len) {
+            if (uv[0] == 0 && (!u->buf_dxgi_fmt || (uv[1] == 0 && uv[2] == 0 && uv[3] == 0))) {
+                memset(dst + off, 0, len - off);
+            } else if (!u->buf_dxgi_fmt || bpp == 4U) {
+                uint32_t *p = (uint32_t *)(dst + off), n = (len - off) / 4U;
+                for (uint32_t i = 0; i < n; i++) p[i] = uv[0];
+            } else if (bpp == 1U) {
+                memset(dst + off, (uint8_t)uv[0], len - off);
+            } else if (bpp == 2U) {
+                uint16_t *p = (uint16_t *)(dst + off), n = (len - off) / 2U;
+                for (uint32_t i = 0; i < n; i++) p[i] = (uint16_t)uv[0];
+            } else {
+                uint32_t *p = (uint32_t *)(dst + off), n = (len - off) / 4U, ncomp = bpp >= 16U ? 4U : 2U;
+                for (uint32_t i = 0; i < n; i++) p[i] = uv[i % ncomp];
+            }
+        }
+    } else if (u->tex && u->tex->mtl_tex && !mtl_is_depth_fmt(u->tex->mtl_fmt)) {
+        id<MTLTexture> vt = srv_tex_view_ex(u, 0, 1);
+        if (!vt) vt = u->tex->mtl_tex;
+        if (is_float && (vt.usage & MTLTextureUsageRenderTarget)) {
+            @autoreleasepool {
+                ctx_end_pass(ctx);
+                id<MTLCommandBuffer> cb = ctx_ensure_cb(ctx);
+                NSUInteger depth = (vt.textureType == MTLTextureType3D) ? vt.depth : 1;
+                NSUInteger slices = (vt.textureType == MTLTextureTypeCube) ? 6
+                                  : (vt.textureType == MTLTextureTypeCubeArray ? vt.arrayLength * 6
+                                  : (vt.textureType == MTLTextureType3D ? 1 : vt.arrayLength));
+                if (slices == 0) slices = 1;
+                for (NSUInteger sl = 0; sl < slices; sl++) {
+                    for (NSUInteger z = 0; z < depth; z++) {
+                        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rpd.colorAttachments[0].texture = vt;
+                        rpd.colorAttachments[0].slice = sl;
+                        if (vt.textureType == MTLTextureType3D) rpd.colorAttachments[0].depthPlane = z;
+                        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        rpd.colorAttachments[0].clearColor = MTLClearColorMake(fv[0], fv[1], fv[2], fv[3]);
+                        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+                        [enc endEncoding];
+                    }
+                }
+            }
+        } else if (vt.storageMode != MTLStorageModePrivate && !dxgi_is_bc(u->tex->dxgi_fmt)) {
+            ctx_flush_gpu(ctx, 1);
+            uint32_t mw = (uint32_t)vt.width, mh = (uint32_t)vt.height;
+            uint32_t md = (vt.textureType == MTLTextureType3D) ? (uint32_t)vt.depth : 1;
+            uint32_t bpp = dxgi_bpp(u->tex->dxgi_fmt);
+            uint32_t pitch = mw * bpp;
+            uint32_t min_p = mtl_min_row_pitch(vt.pixelFormat, mw);
+            if (pitch < min_p) pitch = min_p;
+            uint8_t *row = (uint8_t *)calloc(1, pitch ? pitch : 16);
+            if (row) {
+                if (bpp == 1U) {
+                    memset(row, (uint8_t)uv[0], mw);
+                } else if (bpp == 2U) {
+                    uint16_t *p = (uint16_t *)row;
+                    for (uint32_t x = 0; x < mw; x++) p[x] = (uint16_t)uv[0];
+                } else {
+                    uint32_t ncomp = bpp >= 16U ? 4U : (bpp >= 8U ? 2U : 1U);
+                    uint32_t *p = (uint32_t *)row;
+                    for (uint32_t x = 0; x < mw; x++)
+                        for (uint32_t k = 0; k < ncomp; k++) p[x * ncomp + k] = uv[k];
+                }
+                size_t slice_sz = (size_t)pitch * mh;
+                uint8_t *img = (slice_sz <= (16U << 20)) ? (uint8_t *)malloc(slice_sz) : NULL;
+                if (img) {
+                    for (uint32_t y = 0; y < mh; y++) memcpy(img + (size_t)y * pitch, row, pitch);
+                }
+                NSUInteger slices = (vt.textureType == MTLTextureTypeCube) ? 6
+                                  : (vt.textureType == MTLTextureTypeCubeArray ? vt.arrayLength * 6
+                                  : (vt.textureType == MTLTextureType3D ? 1 : vt.arrayLength));
+                if (slices == 0) slices = 1;
+                for (NSUInteger sl = 0; sl < slices; sl++) {
+                    for (uint32_t z = 0; z < md; z++) {
+                        if (img) {
+                            [vt replaceRegion:MTLRegionMake3D(0, 0, z, mw, mh, 1) mipmapLevel:0 slice:sl
+                                    withBytes:img bytesPerRow:pitch bytesPerImage:slice_sz];
+                        } else {
+                            for (uint32_t y = 0; y < mh; y++)
+                                [vt replaceRegion:MTLRegionMake3D(0, y, z, mw, 1, 1) mipmapLevel:0 slice:sl
+                                        withBytes:row bytesPerRow:pitch bytesPerImage:pitch];
+                        }
+                    }
+                }
+                free(img);
+                free(row);
+            }
+        }
+    }
+    d3d11_unlock();
+}
+static void ctx_ClearUnorderedAccessViewUint(CPU64 *c, void *ud)  { (void)ud; ctx_clear_uav_common(c, 0); }
+static void ctx_ClearUnorderedAccessViewFloat(CPU64 *c, void *ud) { (void)ud; ctx_clear_uav_common(c, 1); }
+
+static void ctx_ClearState(CPU64 *c, void *ud) {
+    (void)ud;
+    D3D11ContextObj *ctx = (D3D11ContextObj *)(uintptr_t)c->rcx;
+    if (!ctx) return;
+    d3d11_lock();
+    ctx_end_pass(ctx);
+    memset(ctx->rtvs, 0, sizeof(ctx->rtvs));
+    ctx->dsv = NULL;
+    ctx->num_rtvs = 0;
+    ctx->vs = NULL; ctx->ps = NULL; ctx->cs = NULL;
+    ctx->layout = NULL;
+    memset(ctx->vbs, 0, sizeof(ctx->vbs));
+    memset(ctx->vb_strides, 0, sizeof(ctx->vb_strides));
+    memset(ctx->vb_offsets, 0, sizeof(ctx->vb_offsets));
+    ctx->ib = NULL; ctx->ib_fmt = 0; ctx->ib_offset = 0;
+    memset(ctx->vs_cbs, 0, sizeof(ctx->vs_cbs));
+    memset(ctx->ps_cbs, 0, sizeof(ctx->ps_cbs));
+    memset(ctx->cs_cbs, 0, sizeof(ctx->cs_cbs));
+    memset(ctx->vs_srvs, 0, sizeof(ctx->vs_srvs));
+    memset(ctx->ps_srvs, 0, sizeof(ctx->ps_srvs));
+    memset(ctx->cs_srvs, 0, sizeof(ctx->cs_srvs));
+    memset(ctx->cs_uavs, 0, sizeof(ctx->cs_uavs));
+    memset(ctx->ps_uavs, 0, sizeof(ctx->ps_uavs));
+    memset(ctx->vs_samplers, 0, sizeof(ctx->vs_samplers));
+    memset(ctx->ps_samplers, 0, sizeof(ctx->ps_samplers));
+    memset(ctx->cs_samplers, 0, sizeof(ctx->cs_samplers));
+    ctx->blend_state = NULL; ctx->has_blend_factor = 0;
+    ctx->ds_state = NULL; ctx->stencil_ref = 0;
+    ctx->rs_state = NULL;
+    ctx->topology = 0;
+    ctx->has_vp = 0; ctx->has_scissor = 0;
+    d3d11_unlock();
+}
+
 static void ctx_ClearDepthStencilView(CPU64 *c, void *ud) {
     (void)ud;
     D3D11ContextObj *ctx = (D3D11ContextObj *)(uintptr_t)c->rcx;
     ComBase *b = (ComBase *)(uintptr_t)c->rdx;
     if (!ctx || !b || b->kind != COM_DSV) return;
     D3D11DSVObj *dsv = (D3D11DSVObj *)b;
-    if (!dsv->tex || !dsv->tex->mtl_tex) return;
+    id<MTLTexture> dt_tex = dsv_mtl_tex(dsv);
+    if (!dsv->tex || !dt_tex) return;
     uint32_t flags = (uint32_t)c->r8;
     float depth = c->xmm[3].f[0];
     uint8_t stencil = (uint8_t)win64_arg_i(c, 4);
-    if (depth < 0.0f || depth > 1.0f) depth = 1.0f;
+    if (!(depth >= 0.0f && depth <= 1.0f)) depth = 1.0f;
     d3d11_lock();
     @autoreleasepool {
         ctx_end_pass(ctx);
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         if (flags & 1) {
-            rpd.depthAttachment.texture = dsv->tex->mtl_tex;
+            rpd.depthAttachment.texture = dt_tex;
             rpd.depthAttachment.loadAction = MTLLoadActionClear;
             rpd.depthAttachment.storeAction = MTLStoreActionStore;
             rpd.depthAttachment.clearDepth = depth;
         }
         if ((flags & 2) && dsv->tex->mtl_fmt == MTLPixelFormatDepth32Float_Stencil8) {
-            rpd.stencilAttachment.texture = dsv->tex->mtl_tex;
+            rpd.stencilAttachment.texture = dt_tex;
             rpd.stencilAttachment.loadAction = MTLLoadActionClear;
             rpd.stencilAttachment.storeAction = MTLStoreActionStore;
             rpd.stencilAttachment.clearStencil = stencil;
@@ -2404,11 +2623,16 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             }
         }
     }
-    D3D11Texture2DObj *dt = (ctx->dsv && ctx->dsv->tex && ctx->dsv->tex->mtl_tex &&
+    D3D11Texture2DObj *dt = (ctx->dsv && ctx->dsv->tex && dsv_mtl_tex(ctx->dsv) &&
                              mtl_is_depth_fmt(ctx->dsv->tex->mtl_fmt)) ? ctx->dsv->tex : NULL;
-    if (nrt > 0 && dt && (dt->width != ref_w || dt->height != ref_h)) dt = NULL;
+    if (dt) {
+        uint32_t dm = ctx->dsv->mip_slice;
+        uint32_t dw = dt->width >> dm; if (dw == 0) dw = 1;
+        uint32_t dh = dt->height >> dm; if (dh == 0) dh = 1;
+        if (nrt > 0 && (dw != ref_w || dh != ref_h)) dt = NULL;
+        else if (nrt == 0) { ref_w = dw; ref_h = dh; }
+    }
     if (nrt == 0 && !dt) return;
-    if (nrt == 0) { ref_w = dt->width; ref_h = dt->height; }
     if (nrt > 0 && !ctx->ps) return;
 
     ensure_shader_compiled(ctx->dev, ctx->vs);
@@ -2581,7 +2805,10 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             }
         }
 
-        int same_pass = (ctx->active_enc != nil && ctx->enc_nrt == nrt && ctx->enc_dt == dt && ctx->enc_layers == layers);
+        uint32_t dt_mip = dt ? ctx->dsv->mip_slice : 0;
+        uint32_t dt_slice = dt ? ctx->dsv->first_slice : 0;
+        int same_pass = (ctx->active_enc != nil && ctx->enc_nrt == nrt && ctx->enc_dt == dt &&
+                         ctx->enc_dt_mip == dt_mip && ctx->enc_dt_slice == dt_slice && ctx->enc_layers == layers);
         for (int i = 0; same_pass && i < 8; i++) {
             uint32_t m = (rts[i] && ctx->rtvs[i]) ? ctx->rtvs[i]->mip_slice : 0;
             uint32_t sl = (rts[i] && ctx->rtvs[i]) ? ctx->rtvs[i]->first_slice : 0;
@@ -2608,11 +2835,12 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             }
             rpd.renderTargetArrayLength = layers;
             if (dt) {
-                rpd.depthAttachment.texture = dt->mtl_tex;
+                id<MTLTexture> dt_tex = dsv_mtl_tex(ctx->dsv);
+                rpd.depthAttachment.texture = dt_tex;
                 rpd.depthAttachment.loadAction = MTLLoadActionLoad;
                 rpd.depthAttachment.storeAction = MTLStoreActionStore;
                 if (dfmt == MTLPixelFormatDepth32Float_Stencil8) {
-                    rpd.stencilAttachment.texture = dt->mtl_tex;
+                    rpd.stencilAttachment.texture = dt_tex;
                     rpd.stencilAttachment.loadAction = MTLLoadActionLoad;
                     rpd.stencilAttachment.storeAction = MTLStoreActionStore;
                 }
@@ -2621,6 +2849,8 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             ctx->active_enc = [cb renderCommandEncoderWithDescriptor:rpd];
             ctx->enc_nrt = nrt;
             ctx->enc_dt = dt;
+            ctx->enc_dt_mip = dt_mip;
+            ctx->enc_dt_slice = dt_slice;
             ctx->enc_layers = layers;
             for (int i = 0; i < 8; i++) {
                 ctx->enc_rt[i] = rts[i];
@@ -2782,6 +3012,16 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             uint32_t scmp[16];
             for (int k = 0; k < 16; k++) scmp[k] = (ctx->ps_samplers[k] && ctx->ps_samplers[k]->cmp_func) ? ctx->ps_samplers[k]->cmp_func : 4U;
             [enc setFragmentBytes:scmp length:sizeof(scmp) atIndex:(NSUInteger)ctx->ps->info.cmp_samp_slot];
+        }
+        if (ctx->vs->info.uses_bufinfo && ctx->vs->info.bufinfo_slot != 0xFF) {
+            uint32_t bsz[40];
+            d3d11_fill_bufinfo(ctx->vs_srvs, NULL, bsz);
+            [enc setVertexBytes:bsz length:sizeof(bsz) atIndex:(NSUInteger)ctx->vs->info.bufinfo_slot];
+        }
+        if (ctx->ps && ctx->ps->info.uses_bufinfo && ctx->ps->info.bufinfo_slot != 0xFF) {
+            uint32_t bsz[40];
+            d3d11_fill_bufinfo(ctx->ps_srvs, ctx->ps_uavs, bsz);
+            [enc setFragmentBytes:bsz length:sizeof(bsz) atIndex:(NSUInteger)ctx->ps->info.bufinfo_slot];
         }
 
         if (args && !indexed) {
@@ -2953,6 +3193,11 @@ static void ctx_dispatch_common(D3D11ContextObj *ctx, uint32_t gx, uint32_t gy, 
             for (int k = 0; k < 16; k++) scmp[k] = (ctx->cs_samplers[k] && ctx->cs_samplers[k]->cmp_func) ? ctx->cs_samplers[k]->cmp_func : 4U;
             [cenc setBytes:scmp length:sizeof(scmp) atIndex:(NSUInteger)ctx->cs->info.cmp_samp_slot];
         }
+        if (ctx->cs->info.uses_bufinfo && ctx->cs->info.bufinfo_slot != 0xFF) {
+            uint32_t bsz[40];
+            d3d11_fill_bufinfo(ctx->cs_srvs, ctx->cs_uavs, bsz);
+            [cenc setBytes:bsz length:sizeof(bsz) atIndex:(NSUInteger)ctx->cs->info.bufinfo_slot];
+        }
         if (use_ctr) [cenc setBuffer:ctx->dev->uav_ctr_buf offset:0 atIndex:(NSUInteger)ctx->cs->info.uav_ctr_slot];
         if (args) [cenc dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:args_off threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
         else      [cenc dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
@@ -3075,17 +3320,25 @@ static void ctx_ResolveSubresource(CPU64 *c, void *ud) {
     D3D11Texture2DObj *dt = (D3D11Texture2DObj *)dst;
     D3D11Texture2DObj *st = (D3D11Texture2DObj *)src;
     if (dt->mtl_tex && st->mtl_tex) {
-        uint32_t dmip = dst_sub < dt->mip_levels ? dst_sub : 0;
-        uint32_t smip = src_sub < st->mip_levels ? src_sub : 0;
-        uint32_t w = dt->width < st->width ? dt->width : st->width;
-        uint32_t h = dt->height < st->height ? dt->height : st->height;
+        uint32_t dmips = dt->mip_levels ? dt->mip_levels : 1;
+        uint32_t smips = st->mip_levels ? st->mip_levels : 1;
+        uint32_t dmip = dst_sub % dmips, dsl = dst_sub / dmips;
+        uint32_t smip = src_sub % smips, ssl = src_sub / smips;
+        if (dsl >= (dt->array_size ? dt->array_size : 1)) dsl = 0;
+        if (ssl >= (st->array_size ? st->array_size : 1)) ssl = 0;
+        uint32_t dw = dt->width >> dmip; if (dw == 0) dw = 1;
+        uint32_t dh = dt->height >> dmip; if (dh == 0) dh = 1;
+        uint32_t sw = st->width >> smip; if (sw == 0) sw = 1;
+        uint32_t sh = st->height >> smip; if (sh == 0) sh = 1;
+        uint32_t w = dw < sw ? dw : sw;
+        uint32_t h = dh < sh ? dh : sh;
         @autoreleasepool {
             ctx_end_pass(ctx);
             id<MTLCommandBuffer> cb = ctx_ensure_cb(ctx);
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-            [blit copyFromTexture:st->mtl_tex sourceSlice:0 sourceLevel:smip
+            [blit copyFromTexture:st->mtl_tex sourceSlice:ssl sourceLevel:smip
                      sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                        toTexture:dt->mtl_tex destinationSlice:0 destinationLevel:dmip
+                        toTexture:dt->mtl_tex destinationSlice:dsl destinationLevel:dmip
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
         }
@@ -3124,6 +3377,7 @@ static void ctx_CopyResource(CPU64 *c, void *ud) {
     if (dst->kind == COM_TEXTURE2D && src->kind == COM_TEXTURE2D) {
         D3D11Texture2DObj *dt = (D3D11Texture2DObj *)dst;
         D3D11Texture2DObj *st = (D3D11Texture2DObj *)src;
+        if (!dt->mtl_tex || !st->mtl_tex) { d3d11_unlock(); return; }
         @autoreleasepool {
             ctx_end_pass(ctx);
             id<MTLCommandBuffer> cb = ctx_ensure_cb(ctx);
@@ -3173,6 +3427,7 @@ static void ctx_CopySubresourceRegion(CPU64 *c, void *ud) {
     if (dst->kind == COM_TEXTURE2D && src->kind == COM_TEXTURE2D) {
         D3D11Texture2DObj *dt = (D3D11Texture2DObj *)dst;
         D3D11Texture2DObj *st = (D3D11Texture2DObj *)src;
+        if (!dt->mtl_tex || !st->mtl_tex) { d3d11_unlock(); return; }
         if (dt->mtl_tex && st->mtl_tex) {
             /* A subresource is mip + slice * mips; a volume has one per mip and is addressed in depth by z. */
             uint32_t smips = st->mip_levels ? st->mip_levels : 1, dmips = dt->mip_levels ? dt->mip_levels : 1;
@@ -4244,6 +4499,8 @@ static void init_d3d11_vtables(void) {
     g_vt_context[48] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::UpdateSubresource", ctx_UpdateSubresource, NULL);
     g_vt_context[49] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::CopyStructureCount", ctx_CopyStructureCount, NULL);
     g_vt_context[50] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::ClearRenderTargetView", ctx_ClearRenderTargetView, NULL);
+    g_vt_context[51] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::ClearUnorderedAccessViewUint", ctx_ClearUnorderedAccessViewUint, NULL);
+    g_vt_context[52] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::ClearUnorderedAccessViewFloat", ctx_ClearUnorderedAccessViewFloat, NULL);
     g_vt_context[53] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::ClearDepthStencilView", ctx_ClearDepthStencilView, NULL);
     g_vt_context[54] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::GenerateMips", ctx_GenerateMips, NULL);
     g_vt_context[57] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::ResolveSubresource", ctx_ResolveSubresource, NULL);
@@ -4253,6 +4510,7 @@ static void init_d3d11_vtables(void) {
     g_vt_context[70] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::CSSetSamplers", ctx_CSSetSamplers, NULL);
     g_vt_context[71] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::CSSetConstantBuffers", ctx_CSSetConstantBuffers, NULL);
     g_vt_context[89] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::OMGetRenderTargets", ctx_OMGetRenderTargets, NULL);
+    g_vt_context[110]= rt_alloc_dynamic_thunk("ID3D11DeviceContext::ClearState", ctx_ClearState, NULL);
     g_vt_context[111]= rt_alloc_dynamic_thunk("ID3D11DeviceContext::Flush", ctx_Flush, NULL);
 
     /* IDXGISwapChain / IDXGIAdapter / IDXGIOutput / IDXGIFactory slots */

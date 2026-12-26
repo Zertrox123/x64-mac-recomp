@@ -5,6 +5,7 @@
 #include <SDL.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mach/mach.h>
 #include <math.h>
 #include <pthread.h>
@@ -119,6 +120,7 @@ typedef enum {
     WH_EVENT = 2,
     WH_FILE = 3,
     WH_SEMAPHORE = 4,
+    WH_TIMER = 5,
 } WinHandleKind;
 
 typedef struct WinHandleObj {
@@ -141,6 +143,9 @@ typedef struct WinHandleObj {
     int            fd;
     int32_t        sem_count;
     int32_t        sem_max;
+    int            timer_armed;
+    struct timespec timer_due;
+    int64_t        timer_period_ns;
 } WinHandleObj;
 
 static pthread_mutex_t g_wh_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -163,6 +168,11 @@ static void wh_free_locked(WinHandleObj *ho) {
     free(ho);
 }
 
+/* 4-byte aligned handles so OVERLAPPED.hEvent & ~1ULL always recovers the original handle. */
+static int wh_handle_to_idx(uint64_t h) {
+    if (h < WIN32_HANDLE_SYNC_BASE || h >= WIN32_HANDLE_SYNC_BASE + 8192ULL * 4ULL || (h & 3ULL) != 0) return -1;
+    return (int)((h - WIN32_HANDLE_SYNC_BASE) >> 2);
+}
 static uint64_t wh_add_handle_locked(WinHandleObj *obj) {
     for (uint32_t i = 0; i < 8192; i++) {
         uint32_t idx = (g_wh_next + i) & 8191;
@@ -170,7 +180,7 @@ static uint64_t wh_add_handle_locked(WinHandleObj *obj) {
             g_wh_slots[idx] = obj;
             g_wh_next = idx + 1;
             obj->handles++;
-            return (uint64_t)(idx + 0x100);
+            return WIN32_HANDLE_SYNC_BASE + (uint64_t)idx * 4ULL;
         }
     }
     return 0;
@@ -184,8 +194,8 @@ static uint64_t wh_alloc(WinHandleObj *obj) {
     return h;
 }
 static WinHandleObj *wh_get(uint64_t h) {
-    if (h < 0x100 || h >= 0x100 + 8192) return NULL;
-    return g_wh_slots[h - 0x100];
+    int idx = wh_handle_to_idx(h);
+    return (idx >= 0) ? g_wh_slots[idx] : NULL;
 }
 
 /* ---- CRITICAL_SECTION lock-free open-addressing table (Windows 40B vs macOS 64B mutex) ---- */
@@ -823,7 +833,7 @@ static void w_CreateThread(CPU64 *c, void *ud) {
     if (!handle || pthread_create(&ho->tid, NULL, win_thread_tramp, st) != 0) {
         pthread_mutex_lock(&g_wh_mu);
         thread_unlist_locked(ho);
-        if (handle) g_wh_slots[handle - 0x100] = NULL;
+        if (handle) g_wh_slots[wh_handle_to_idx(handle)] = NULL;
         pthread_mutex_unlock(&g_wh_mu);
         if (handle) pthread_cond_destroy(&ho->ev_cv);
         free(st); free(ho); c->rax = 0; return;
@@ -895,7 +905,7 @@ static void w_DuplicateHandle(CPU64 *c, void *ud) {
     uint64_t h = ho ? wh_add_handle_locked(ho) : src; /* files and mappings keep their handle value */
     if (ho && h) ho->closed = 0;
     if (ho && h && ((uint32_t)win64_arg_i(c, 6) & 1U) && !cur) { /* DUPLICATE_CLOSE_SOURCE */
-        g_wh_slots[src - 0x100] = NULL;
+        g_wh_slots[wh_handle_to_idx(src)] = NULL;
         ho->handles--;
     }
     pthread_mutex_unlock(&g_wh_mu);
@@ -1023,11 +1033,90 @@ static void w_ReleaseSemaphore(CPU64 *c, void *ud) {
     c->rax = 1;
 }
 
+static int ts_cmp(const struct timespec *a, const struct timespec *b) {
+    if (a->tv_sec != b->tv_sec) return (a->tv_sec < b->tv_sec) ? -1 : 1;
+    if (a->tv_nsec != b->tv_nsec) return (a->tv_nsec < b->tv_nsec) ? -1 : 1;
+    return 0;
+}
+static void ts_add_ns(struct timespec *t, int64_t ns) {
+    t->tv_sec += (time_t)(ns / 1000000000LL);
+    t->tv_nsec += (long)(ns % 1000000000LL);
+    if (t->tv_nsec >= 1000000000L) { t->tv_sec++; t->tv_nsec -= 1000000000L; }
+}
+static void wh_timer_refresh_locked(WinHandleObj *ho, const struct timespec *now) {
+    if (!ho || ho->kind != WH_TIMER || !ho->timer_armed || ts_cmp(now, &ho->timer_due) < 0) return;
+    ho->ev_signaled = 1;
+    if (ho->timer_period_ns > 0) {
+        ts_add_ns(&ho->timer_due, ho->timer_period_ns);
+        if (ts_cmp(now, &ho->timer_due) >= 0) {
+            ho->timer_due = *now;
+            ts_add_ns(&ho->timer_due, ho->timer_period_ns);
+        }
+    } else {
+        ho->timer_armed = 0;
+    }
+}
+static void w_CreateWaitableTimerA(CPU64 *c, void *ud) {
+    (void)ud;
+    WinHandleObj *ho = (WinHandleObj *)calloc(1, sizeof(WinHandleObj));
+    ho->kind = WH_TIMER;
+    ho->ev_manual = (c->rdx != 0) ? 1 : 0;
+    c->rax = wh_alloc(ho);
+}
+static void w_CreateWaitableTimerExA(CPU64 *c, void *ud) {
+    (void)ud;
+    WinHandleObj *ho = (WinHandleObj *)calloc(1, sizeof(WinHandleObj));
+    ho->kind = WH_TIMER;
+    ho->ev_manual = ((uint32_t)c->r8 & 1U) ? 1 : 0; /* CREATE_WAITABLE_TIMER_MANUAL_RESET */
+    c->rax = wh_alloc(ho);
+}
+static void w_SetWaitableTimer(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rdx) { c->rax = 0; return; }
+    int64_t due100 = (int64_t)R64(c->rdx);
+    int32_t period_ms = (int32_t)c->r8;
+    struct timespec due;
+    if (due100 <= 0) {
+        clock_gettime(CLOCK_REALTIME, &due);
+        uint64_t rel100 = (due100 == INT64_MIN) ? (uint64_t)3153600000000000ULL : (uint64_t)(-due100);
+        if (rel100 > 3153600000000000ULL) rel100 = 3153600000000000ULL;
+        ts_add_ns(&due, (int64_t)rel100 * 100LL);
+    } else {
+        int64_t unix100 = due100 - 116444736000000000LL;
+        if (unix100 <= 0) {
+            clock_gettime(CLOCK_REALTIME, &due);
+        } else {
+            due.tv_sec = (time_t)(unix100 / 10000000LL);
+            due.tv_nsec = (long)((unix100 % 10000000LL) * 100LL);
+        }
+    }
+    pthread_mutex_lock(&g_wh_mu);
+    WinHandleObj *ho = wh_get(c->rcx);
+    if (!ho || ho->kind != WH_TIMER) { pthread_mutex_unlock(&g_wh_mu); c->rax = 0; return; }
+    ho->timer_due = due;
+    ho->timer_period_ns = (period_ms > 0) ? (int64_t)period_ms * 1000000LL : 0;
+    ho->timer_armed = 1;
+    ho->ev_signaled = 0;
+    pthread_cond_broadcast(&ho->ev_cv);
+    if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
+    pthread_mutex_unlock(&g_wh_mu);
+    c->rax = 1;
+}
+static void w_CancelWaitableTimer(CPU64 *c, void *ud) {
+    (void)ud;
+    pthread_mutex_lock(&g_wh_mu);
+    WinHandleObj *ho = wh_get(c->rcx);
+    if (!ho || ho->kind != WH_TIMER) { pthread_mutex_unlock(&g_wh_mu); c->rax = 0; return; }
+    ho->timer_armed = 0;
+    pthread_mutex_unlock(&g_wh_mu);
+    c->rax = 1;
+}
+
 static int wh_is_signaled_locked(uint64_t h) {
     if (h >= WIN32_HANDLE_MUTEX_BASE && h < WIN32_HANDLE_MUTEX_LIMIT) return 1; /* mutex */
     WinHandleObj *ho = wh_get(h);
     if (!ho) return 1;
-    if (ho->kind == WH_EVENT) return ho->ev_signaled;
+    if (ho->kind == WH_EVENT || ho->kind == WH_TIMER) return ho->ev_signaled;
     if (ho->kind == WH_SEMAPHORE) return ho->sem_count > 0;
     if (ho->kind == WH_THREAD) return ho->finished;
     return 1;
@@ -1038,7 +1127,7 @@ static void wh_consume_locked(uint64_t h) {
     WinHandleObj *ho = wh_get(h);
     if (!ho) return;
     if (ho->kind == WH_THREAD) g_tls_waited_thread = 1;
-    if (ho->kind == WH_EVENT && !ho->ev_manual) ho->ev_signaled = 0;
+    if ((ho->kind == WH_EVENT || ho->kind == WH_TIMER) && !ho->ev_manual) ho->ev_signaled = 0;
     else if (ho->kind == WH_SEMAPHORE && ho->sem_count > 0) ho->sem_count--;
 }
 
@@ -1055,6 +1144,20 @@ static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int w
 
     pthread_mutex_lock(&g_wh_mu);
     for (;;) {
+        struct timespec now;
+        int have_now = 0;
+        int has_timer_dl = 0;
+        struct timespec timer_dl = {0, 0};
+        for (uint32_t i = 0; i < count; i++) {
+            WinHandleObj *ho = wh_get(handles[i]);
+            if (!ho || ho->kind != WH_TIMER || !ho->timer_armed) continue;
+            if (!have_now) { clock_gettime(CLOCK_REALTIME, &now); have_now = 1; }
+            wh_timer_refresh_locked(ho, &now);
+            if (ho->timer_armed && (!has_timer_dl || ts_cmp(&ho->timer_due, &timer_dl) < 0)) {
+                timer_dl = ho->timer_due;
+                has_timer_dl = 1;
+            }
+        }
         if (wait_all) {
             int all_ready = 1;
             for (uint32_t i = 0; i < count; i++) {
@@ -1078,27 +1181,34 @@ static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int w
             pthread_mutex_unlock(&g_wh_mu);
             return 0x102; /* WAIT_TIMEOUT */
         }
+        int use_timer_dl = (has_timer_dl && (!has_timeout || ts_cmp(&timer_dl, &deadline) < 0));
+        int eff_has_dl = (has_timeout || has_timer_dl);
+        const struct timespec *eff_dl = use_timer_dl ? &timer_dl : &deadline;
         WinHandleObj *single_ho = (count == 1) ? wh_get(handles[0]) : NULL;
         if (single_ho) {
             single_ho->waiters++;
-            int rc = has_timeout
-                ? pthread_cond_timedwait(&single_ho->ev_cv, &g_wh_mu, &deadline)
+            int rc = eff_has_dl
+                ? pthread_cond_timedwait(&single_ho->ev_cv, &g_wh_mu, eff_dl)
                 : pthread_cond_wait(&single_ho->ev_cv, &g_wh_mu);
             single_ho->waiters--;
             int was_closed = single_ho->closed;
             wh_free_locked(single_ho);
-            if (rc == ETIMEDOUT || was_closed) {
+            if (was_closed) {
                 pthread_mutex_unlock(&g_wh_mu);
-                if (was_closed) { win32_set_last_error(6U /* ERROR_INVALID_HANDLE */); return 0xFFFFFFFFU; }
+                win32_set_last_error(6U /* ERROR_INVALID_HANDLE */);
+                return 0xFFFFFFFFU;
+            }
+            if (rc == ETIMEDOUT && !use_timer_dl) {
+                pthread_mutex_unlock(&g_wh_mu);
                 return 0x102;
             }
         } else {
             g_wh_multi_waiters++;
-            int rc = has_timeout
-                ? pthread_cond_timedwait(&g_wh_cv, &g_wh_mu, &deadline)
+            int rc = eff_has_dl
+                ? pthread_cond_timedwait(&g_wh_cv, &g_wh_mu, eff_dl)
                 : pthread_cond_wait(&g_wh_cv, &g_wh_mu);
             g_wh_multi_waiters--;
-            if (rc == ETIMEDOUT) {
+            if (rc == ETIMEDOUT && !use_timer_dl) {
                 pthread_mutex_unlock(&g_wh_mu);
                 return 0x102;
             }
@@ -1160,7 +1270,7 @@ static void w_CloseHandle(CPU64 *c, void *ud) {
     pthread_mutex_lock(&g_wh_mu);
     WinHandleObj *ho = wh_get(c->rcx);
     if (!ho) { pthread_mutex_unlock(&g_wh_mu); c->rax = 1; return; }
-    g_wh_slots[c->rcx - 0x100] = NULL;
+    g_wh_slots[wh_handle_to_idx(c->rcx)] = NULL;
     if (--ho->handles > 0) { pthread_mutex_unlock(&g_wh_mu); c->rax = 1; return; }
     ho->closed = 1;
     int fd_to_close = (ho->kind == WH_FILE && ho->fd >= 0) ? ho->fd : -1;
@@ -2751,6 +2861,13 @@ static const Win32ShimEntry k_win32_64_shims[] = {
     { "CreateSemaphoreW",                     w_CreateSemaphoreA },
     { "CreateSemaphoreExA",                   w_CreateSemaphoreA },
     { "CreateSemaphoreExW",                   w_CreateSemaphoreA },
+    { "CreateWaitableTimerA",                 w_CreateWaitableTimerA },
+    { "CreateWaitableTimerW",                 w_CreateWaitableTimerA },
+    { "CreateWaitableTimerExA",               w_CreateWaitableTimerExA },
+    { "CreateWaitableTimerExW",               w_CreateWaitableTimerExA },
+    { "SetWaitableTimer",                     w_SetWaitableTimer },
+    { "SetWaitableTimerEx",                   w_SetWaitableTimer },
+    { "CancelWaitableTimer",                  w_CancelWaitableTimer },
     { "ReleaseSemaphore",                     w_ReleaseSemaphore },
     { "WaitForSingleObject",                  w_WaitForSingleObject },
     { "WaitForSingleObjectEx",                w_WaitForSingleObject },

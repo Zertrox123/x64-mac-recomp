@@ -19,6 +19,7 @@
 #define WIN32_HANDLE_FIND_MAX      64U
 #define WIN32_HANDLE_MAP_BASE      0x50000ULL
 #define WIN32_HANDLE_MAP_MAX       128U
+#define WIN32_HANDLE_SYNC_BASE     0x60000ULL /* 4-byte aligned WH_* slots (h & ~1 keeps handle intact) */
 
 static inline int win32_handle_to_fd(uint64_t h) {
     if (h >= WIN32_HANDLE_FD_BASE && h < WIN32_HANDLE_FD_LIMIT) {
