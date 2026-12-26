@@ -50,12 +50,13 @@ typedef struct {
     int               pend_tail;
     int               pend_count;
     int               draining;
+    int               destroyed;
 } XA2SourceVoice;
 
 static uint64_t g_vt_mm_enum[8], g_vt_mm_coll[8], g_vt_mm_dev[8], g_vt_prop_store[8];
 static uint64_t g_vt_wasapi_client[21] /* IAudioClient3 */, g_vt_wasapi_render[8], g_vt_wasapi_capture[8], g_vt_wasapi_clock[8];
 static uint64_t g_vt_xa2[16], g_vt_xa2_27[16], g_vt_xa2_master[24], g_vt_xa2_27_master[24], g_vt_xa2_source[32];
-static int      g_audio_vt_ready = 0;
+static pthread_once_t g_audio_vt_once = PTHREAD_ONCE_INIT;
 static AudioComObj g_mm_enum_obj, g_mm_coll_obj, g_mm_dev_obj, g_prop_store_obj;
 static AudioComObj g_mm_cap_coll_obj, g_mm_cap_dev_obj, g_cap_prop_store_obj;
 static AudioComObj g_mm_all_coll_obj, g_mm_endpoint_obj, g_mm_cap_endpoint_obj;
@@ -400,9 +401,9 @@ static void wasapi_Start(CPU64 *c, void *ud) {
         if (wc->dev) SDL_PauseAudioDevice(wc->dev, 0);
         if (wc->event_handle) {
             wasapi_signal_event(wc->event_handle);
-            if (!wc->ev_thread_running) {
-                wc->ev_thread_running = 1;
-                if (pthread_create(&wc->ev_thread, NULL, wasapi_event_pump, wc) != 0) wc->ev_thread_running = 0;
+            if (!atomic_exchange(&wc->ev_thread_running, 1)) {
+                if (pthread_create(&wc->ev_thread, NULL, wasapi_event_pump, wc) != 0)
+                    atomic_store(&wc->ev_thread_running, 0);
             }
         }
     }
@@ -458,9 +459,17 @@ static void wasapi_QI(CPU64 *c, void *ud) {
 static void wasapi_Release(CPU64 *c, void *ud) {
     (void)ud;
     WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
-    int left = atomic_load(&wc->refs) - 1;
-    wasapi_client_unref(wc);
-    c->rax = (uint64_t)left;
+    int prev = atomic_fetch_sub(&wc->refs, 1);
+    if (prev == 1) {
+        wasapi_log(wc, "Destroy");
+        wc->started = 0;
+        wasapi_stop_pump(wc);
+        if (wc->dev) SDL_CloseAudioDevice(wc->dev);
+        free(wc->mic.pcm);
+        free(wc->scratch);
+        free(wc);
+    }
+    c->rax = (uint64_t)(prev - 1);
 }
 static void wasapi_svc_AddRef(CPU64 *c, void *ud) {
     (void)ud;
@@ -608,7 +617,13 @@ static void wasapi_cap_GetBuffer(CPU64 *c, void *ud) {
     uint32_t n = (wc->buffer_frames && avail > wc->buffer_frames) ? wc->buffer_frames : avail;
     size_t need = (size_t)n * wc->frame_bytes;
     if (need > wc->scratch_cap) {
-        wc->scratch = (uint8_t *)realloc(wc->scratch, need);
+        uint8_t *nb = (uint8_t *)realloc(wc->scratch, need);
+        if (!nb) {
+            if (pflags) W32(pflags, 0);
+            c->rax = 0x8007000EULL; /* E_OUTOFMEMORY */
+            return;
+        }
+        wc->scratch = nb;
         wc->scratch_cap = need;
     }
     uint32_t got = wasapi_cap_read(wc, wc->scratch, (uint32_t)need) / wc->frame_bytes;
@@ -628,7 +643,9 @@ static void wasapi_GetBuffer(CPU64 *c, void *ud) {
     if (!wc || !c->r8) { c->rax = 0x80070057ULL; return; }
     size_t need = (size_t)nframes * wc->frame_bytes;
     if (need > wc->scratch_cap) {
-        wc->scratch = (uint8_t *)realloc(wc->scratch, need);
+        uint8_t *nb = (uint8_t *)realloc(wc->scratch, need);
+        if (!nb) { c->rax = 0x8007000EULL; return; }
+        wc->scratch = nb;
         wc->scratch_cap = need;
     }
     memset(wc->scratch, 0, need);
@@ -1040,7 +1057,9 @@ static void xa2_fire_buf_end(CPU64 *c, XA2SourceVoice *v, uint64_t ctx_va) {
     if (fn > 0x10000ULL) rt_invoke_win64(c, fn, v->cb_va, ctx_va, 0, 0, 0, 0);
 }
 
+static _Thread_local XA2SourceVoice *g_tls_draining_voice = NULL;
 static void xa2_drain_voice_claimed(CPU64 *c, XA2SourceVoice *v, int force_all) {
+    g_tls_draining_voice = v;
     uint64_t done_ctx[32];
     int n_done = 0;
     pthread_mutex_lock(&g_xa2_mu);
@@ -1059,7 +1078,10 @@ static void xa2_drain_voice_claimed(CPU64 *c, XA2SourceVoice *v, int force_all) 
     }
     pthread_mutex_unlock(&g_xa2_mu);
     for (int i = 0; i < n_done; i++) xa2_fire_buf_end(c, v, done_ctx[i]);
+    g_tls_draining_voice = NULL;
+    int destroyed = __atomic_load_n(&v->destroyed, __ATOMIC_ACQUIRE);
     __atomic_store_n(&v->draining, 0, __ATOMIC_RELEASE);
+    if (destroyed) free(v);
 }
 
 static void xa2_drain_voice(CPU64 *c, XA2SourceVoice *v, int force_all) {
@@ -1160,7 +1182,7 @@ static void xa2_CreateSourceVoice(CPU64 *c, void *ud) {
         SDL_zero(want);
         want.freq = (int)sv->sample_rate;
         want.channels = (Uint8)sv->channels;
-        want.format = is_flt ? AUDIO_F32LSB : ((sv->bits == 8) ? AUDIO_U8 : AUDIO_S16LSB);
+        want.format = is_flt ? AUDIO_F32LSB : ((sv->bits == 8) ? AUDIO_U8 : ((sv->bits == 32) ? AUDIO_S32LSB : AUDIO_S16LSB));
         want.samples = 512;
         sv->dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
         if (getenv("ELF64_IO_LOG"))
@@ -1238,8 +1260,12 @@ static void xa2s_DestroyVoice(CPU64 *c, void *ud) {
     SDL_AudioDeviceID dev = sv->dev;
     sv->dev = 0;
     pthread_mutex_unlock(&g_xa2_mu);
-    while (__atomic_load_n(&sv->draining, __ATOMIC_ACQUIRE)) sched_yield();
     if (dev) SDL_CloseAudioDevice(dev);
+    if (g_tls_draining_voice == sv) {
+        __atomic_store_n(&sv->destroyed, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&sv->draining, __ATOMIC_ACQUIRE)) sched_yield();
     free(sv);
 }
 static void xa2s_Start(CPU64 *c, void *ud) {
@@ -1319,9 +1345,7 @@ static void xa2s_GetFreqRatio(CPU64 *c, void *ud) {
     if (c->rdx) { uint32_t u; memcpy(&u, &r, 4); W32(c->rdx, u); }
 }
 
-static void init_audio_vtables(void) {
-    if (g_audio_vt_ready) return;
-    g_audio_vt_ready = 1;
+static void init_audio_vtables_impl(void) {
     uint64_t t_qi   = rt_alloc_dynamic_thunk("Audio::QI", ac_qi, NULL);
     uint64_t t_add  = rt_alloc_dynamic_thunk("Audio::AddRef", ac_add, NULL);
     uint64_t t_rel  = rt_alloc_dynamic_thunk("Audio::Release", ac_rel, NULL);
@@ -1428,6 +1452,9 @@ static void init_audio_vtables(void) {
     g_vt_xa2_source[25] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::GetState", xa2s_GetState, NULL);
     g_vt_xa2_source[26] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::SetFrequencyRatio", xa2s_SetFreqRatio, NULL);
     g_vt_xa2_source[27] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::GetFrequencyRatio", xa2s_GetFreqRatio, NULL);
+}
+static void init_audio_vtables(void) {
+    pthread_once(&g_audio_vt_once, init_audio_vtables_impl);
 }
 
 static void w_XAudio2Create(CPU64 *c, void *ud) {

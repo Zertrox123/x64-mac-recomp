@@ -56,10 +56,11 @@ typedef struct {
     int                           initialized;
     AURenderCallbackStruct        render_cb;
     AudioStreamBasicDescription   stream_fmt;
-    float                        *in_bufs[2];
-    float                        *out_bufs[2];
-    float                        *in_ptrs[2];
-    float                        *out_ptrs[2];
+#define VST2_MAX_CH 16
+    float                        *in_bufs[VST2_MAX_CH];
+    float                        *out_bufs[VST2_MAX_CH];
+    float                        *in_ptrs[VST2_MAX_CH];
+    float                        *out_ptrs[VST2_MAX_CH];
     size_t                        buf_cap;
     pthread_mutex_t               lock;
 } Vst2AUInstance;
@@ -110,6 +111,7 @@ static void vst2_init_runtime_once(void) {
         if (va) { g_vst2_entry_va = va; break; }
     }
     if (!g_vst2_entry_va) g_vst2_entry_va = g_rt_main_addr ? g_rt_main_addr : g_rt_entry_addr;
+    rt_destroy_thread_cpu(&init_cpu);
 }
 
 /* ABI-aware invocation helpers for VST2 AEffect callbacks */
@@ -202,18 +204,28 @@ static void vst2_call_process_replacing(Vst2AUInstance *inst, float **ins, float
     }
 }
 
-static void vst2_ensure_bufs(Vst2AUInstance *inst, size_t nframes) {
-    if (nframes <= inst->buf_cap) return;
+static int vst2_ensure_bufs(Vst2AUInstance *inst, size_t nframes) {
+    if (nframes <= inst->buf_cap) return 1;
     size_t cap = nframes < 1024 ? 1024 : nframes;
-    for (int ch = 0; ch < 2; ch++) {
+    float *new_in[VST2_MAX_CH] = {0}, *new_out[VST2_MAX_CH] = {0};
+    for (int ch = 0; ch < VST2_MAX_CH; ch++) {
+        new_in[ch] = (float *)calloc(cap, sizeof(float));
+        new_out[ch] = (float *)calloc(cap, sizeof(float));
+        if (!new_in[ch] || !new_out[ch]) {
+            for (int k = 0; k <= ch; k++) { free(new_in[k]); free(new_out[k]); }
+            return 0;
+        }
+    }
+    for (int ch = 0; ch < VST2_MAX_CH; ch++) {
         free(inst->in_bufs[ch]);
         free(inst->out_bufs[ch]);
-        inst->in_bufs[ch] = (float *)calloc(cap, sizeof(float));
-        inst->out_bufs[ch] = (float *)calloc(cap, sizeof(float));
-        inst->in_ptrs[ch] = inst->in_bufs[ch];
-        inst->out_ptrs[ch] = inst->out_bufs[ch];
+        inst->in_bufs[ch] = new_in[ch];
+        inst->out_bufs[ch] = new_out[ch];
+        inst->in_ptrs[ch] = new_in[ch];
+        inst->out_ptrs[ch] = new_out[ch];
     }
     inst->buf_cap = cap;
+    return 1;
 }
 
 /* ---- Apple AudioUnit v2 method implementations ---- */
@@ -329,20 +341,28 @@ static OSStatus au_SetProperty(void *self, AudioUnitPropertyID prop, AudioUnitSc
     switch (prop) {
         case kAudioUnitProperty_StreamFormat:
             if (inSize < sizeof(AudioStreamBasicDescription)) return kAudio_ParamError;
+            pthread_mutex_lock(&inst->lock);
             memcpy(&inst->stream_fmt, inData, sizeof(AudioStreamBasicDescription));
             if (inst->stream_fmt.mSampleRate > 0.0) inst->sample_rate = inst->stream_fmt.mSampleRate;
+            pthread_mutex_unlock(&inst->lock);
             return noErr;
         case kAudioUnitProperty_SampleRate:
             if (inSize < sizeof(Float64)) return kAudio_ParamError;
+            pthread_mutex_lock(&inst->lock);
             inst->sample_rate = *(const Float64 *)inData;
+            pthread_mutex_unlock(&inst->lock);
             return noErr;
         case kAudioUnitProperty_MaximumFramesPerSlice:
             if (inSize < sizeof(UInt32)) return kAudio_ParamError;
+            pthread_mutex_lock(&inst->lock);
             inst->max_frames = *(const UInt32 *)inData;
+            pthread_mutex_unlock(&inst->lock);
             return noErr;
         case kAudioUnitProperty_SetRenderCallback:
             if (inSize < sizeof(AURenderCallbackStruct)) return kAudio_ParamError;
+            pthread_mutex_lock(&inst->lock);
             memcpy(&inst->render_cb, inData, sizeof(AURenderCallbackStruct));
+            pthread_mutex_unlock(&inst->lock);
             return noErr;
         default: return kAudioUnitErr_InvalidProperty;
     }
@@ -398,8 +418,11 @@ static OSStatus au_Render(void *self, AudioUnitRenderActionFlags *ioFlags, const
         }
     }
     pthread_mutex_lock(&inst->lock);
-    vst2_ensure_bufs(inst, inFrames);
-    for (UInt32 ch = 0; ch < 2; ch++) {
+    if (!vst2_ensure_bufs(inst, inFrames)) {
+        pthread_mutex_unlock(&inst->lock);
+        return kAudio_MemFullError;
+    }
+    for (UInt32 ch = 0; ch < VST2_MAX_CH; ch++) {
         if (ch < nch && ioData->mBuffers[ch].mData) {
             memcpy(inst->in_bufs[ch], ioData->mBuffers[ch].mData, need);
         } else {
@@ -441,7 +464,10 @@ static OSStatus au_Open(void *self, AudioComponentInstance comp) {
     uint64_t eff = g_rt_is_win64
         ? rt_invoke_win64(&inst->cpu, g_vst2_entry_va, g_vst2_host_cb_thunk, 0, 0, 0, 0, 0)
         : rt_invoke64(&inst->cpu, g_vst2_entry_va, g_vst2_host_cb_thunk, 0, 0, 0, 0, 0);
-    if (!eff || R32(eff + VST_OFF_MAGIC) != VST_MAGIC) return kAudioUnitErr_FailedInitialization;
+    if (!eff || R32(eff + VST_OFF_MAGIC) != VST_MAGIC) {
+        rt_destroy_thread_cpu(&inst->cpu);
+        return kAudioUnitErr_FailedInitialization;
+    }
     inst->effect_va       = eff;
     inst->dispatcher_va   = R64(eff + VST_OFF_DISPATCHER);
     inst->set_param_va    = R64(eff + VST_OFF_SETPARAM);
@@ -450,6 +476,10 @@ static OSStatus au_Open(void *self, AudioComponentInstance comp) {
     inst->num_params      = (int32_t)R32(eff + VST_OFF_NUM_PARAMS);
     inst->num_inputs      = (int32_t)R32(eff + VST_OFF_NUM_INPUTS);
     inst->num_outputs     = (int32_t)R32(eff + VST_OFF_NUM_OUTPUTS);
+    if (inst->num_inputs > VST2_MAX_CH || inst->num_outputs > VST2_MAX_CH) {
+        rt_destroy_thread_cpu(&inst->cpu);
+        return kAudioUnitErr_FailedInitialization;
+    }
     inst->sample_rate     = 44100.0;
     inst->max_frames      = 512;
     inst->stream_fmt.mSampleRate       = 44100.0;

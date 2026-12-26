@@ -978,11 +978,11 @@ def lift_sse(insn: Insn) -> Optional[str]:
         return f"c->{REG_INFO[ops[0]][0]}.df[0] = (double)({sv});"
     if m in ("cvttss2si", "cvtss2si"):
         w = op_width(ops[0], nr) or 32
-        fn = "(int64_t)" if m == "cvttss2si" else "(int64_t)llrintf"
-        return f"{write_op(ops[0], w, f'(uint64_t){fn}({read_xmm_float(ops[1], nr)})', nr)};"
+        fn = ("f_cvtt_i64" if w == 64 else "f_cvtt_i32") if m == "cvttss2si" else ("f_cvt_i64" if w == 64 else "f_cvt_i32")
+        return f"{write_op(ops[0], w, f'(uint64_t){fn}((double)({read_xmm_float(ops[1], nr)}))', nr)};"
     if m in ("cvttsd2si", "cvtsd2si"):
         w = op_width(ops[0], nr) or 32
-        fn = "(int64_t)" if m == "cvttsd2si" else "(int64_t)llrint"
+        fn = ("f_cvtt_i64" if w == 64 else "f_cvtt_i32") if m == "cvttsd2si" else ("f_cvt_i64" if w == 64 else "f_cvt_i32")
         return f"{write_op(ops[0], w, f'(uint64_t){fn}({read_xmm_double(ops[1], nr)})', nr)};"
     if m == "cvtss2sd":
         return f"c->{REG_INFO[ops[0]][0]}.df[0] = (double)({read_xmm_float(ops[1], nr)});"
@@ -993,20 +993,24 @@ def lift_sse(insn: Insn) -> Optional[str]:
         return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; for (int _i=0; _i<4; _i++) {d}.f[_i] = (float)_s.sd[_i]; }}"
     if m in ("cvttps2dq", "cvtps2dq"):
         d = f"c->{REG_INFO[ops[0]][0]}"
-        fn = "(int32_t)" if m == "cvttps2dq" else "(int32_t)lrintf"
-        return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; for (int _i=0; _i<4; _i++) {d}.sd[_i] = {fn}(_s.f[_i]); }}"
+        fn = "f_cvtt_i32" if m == "cvttps2dq" else "f_cvt_i32"
+        return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; for (int _i=0; _i<4; _i++) {d}.sd[_i] = {fn}((double)_s.f[_i]); }}"
     if m == "cvtps2pd":
         d = f"c->{REG_INFO[ops[0]][0]}"
-        return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; {d}.df[0] = (double)_s.f[0]; {d}.df[1] = (double)_s.f[1]; }}"
+        mm = parse_mem(ops[1], nr)
+        src = f"{{ .q = {{ R64({mm[1]}), 0 }} }}" if mm else read_xmm128(ops[1], nr)
+        return f"{{ Xmm128 _s = {src}; {d}.df[0] = (double)_s.f[0]; {d}.df[1] = (double)_s.f[1]; }}"
     if m == "cvtdq2pd":
         d = f"c->{REG_INFO[ops[0]][0]}"
-        return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; {d}.df[0] = (double)_s.sd[0]; {d}.df[1] = (double)_s.sd[1]; }}"
+        mm = parse_mem(ops[1], nr)
+        src = f"{{ .q = {{ R64({mm[1]}), 0 }} }}" if mm else read_xmm128(ops[1], nr)
+        return f"{{ Xmm128 _s = {src}; {d}.df[0] = (double)_s.sd[0]; {d}.df[1] = (double)_s.sd[1]; }}"
     if m == "cvtpd2ps":
         d = f"c->{REG_INFO[ops[0]][0]}"
         return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; {d}.f[0] = (float)_s.df[0]; {d}.f[1] = (float)_s.df[1]; {d}.q[1] = 0; }}"
     if m in ("cvttpd2dq", "cvtpd2dq"):
         d = f"c->{REG_INFO[ops[0]][0]}"
-        fn = "(int32_t)" if m == "cvttpd2dq" else "(int32_t)lrint"
+        fn = "f_cvtt_i32" if m == "cvttpd2dq" else "f_cvt_i32"
         return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; {d}.sd[0] = {fn}(_s.df[0]); {d}.sd[1] = {fn}(_s.df[1]); {d}.q[1] = 0; }}"
 
     # Packed integer ALU + shuffles + masks
@@ -1479,11 +1483,15 @@ def lift_sse(insn: Insn) -> Optional[str]:
             f"for (int _i=0; _i<8; _i++) _r.sw[_i] = (int16_t)((((int32_t)_a.sw[_i] * (int32_t)_b.sw[_i]) + 0x4000) >> 15); {d} = _r; }}"
         )
     if m in ("psignb", "psignw", "psignd"):
-        fld, cnt = {"psignb": ("sb", 16), "psignw": ("sw", 8), "psignd": ("sd", 4)}[m]
+        fld, ufld, uty, cnt = {
+            "psignb": ("sb", "b", "uint8_t", 16),
+            "psignw": ("sw", "w", "uint16_t", 8),
+            "psignd": ("sd", "d", "uint32_t", 4),
+        }[m]
         d = f"c->{REG_INFO[ops[0]][0]}"
         return (
             f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; "
-            f"for (int _i=0; _i<{cnt}; _i++) {{ if (_s.{fld}[_i] < 0) {d}.{fld}[_i] = -{d}.{fld}[_i]; else if (_s.{fld}[_i] == 0) {d}.{fld}[_i] = 0; }} }}"
+            f"for (int _i=0; _i<{cnt}; _i++) {{ if (_s.{fld}[_i] < 0) {d}.{ufld}[_i] = ({uty})(0U - {d}.{ufld}[_i]); else if (_s.{fld}[_i] == 0) {d}.{ufld}[_i] = 0; }} }}"
         )
     if m == "stmxcsr":
         mm = parse_mem(ops[0], nr)
@@ -3129,14 +3137,25 @@ def lift_insn(
 
     # Stack
     if m == "push":
+        pw = op_width(ops[0], nr)
+        if pw == 16:
+            v = read_op(ops[0], 16, nr)
+            if is_arch32:
+                return f"{{ uint16_t _pv = (uint16_t)({v}); c->rsp = (uint32_t)(c->rsp - 2U); W16(c->rsp, _pv); }}"
+            return f"{{ uint16_t _pv = (uint16_t)({v}); c->rsp -= 2ULL; W16(c->rsp, _pv); }}"
         if is_arch32:
-            w = op_width(ops[0], nr) or 32
+            w = pw or 32
             v = sign_ext_expr(read_op(ops[0], w, nr), w) if w < 32 else read_op(ops[0], 32, nr)
             return f"push32(c, (uint32_t)({v}));"
-        w = op_width(ops[0], nr) or 64
+        w = pw or 64
         v = sign_ext_expr(read_op(ops[0], w, nr), w) if w < 64 else read_op(ops[0], 64, nr)
         return f"push64(c, {v});"
     if m == "pop":
+        pw = op_width(ops[0], nr)
+        if pw == 16:
+            if is_arch32:
+                return f"{{ uint16_t _pv = R16(c->rsp); c->rsp = (uint32_t)(c->rsp + 2U); {write_op(ops[0], 16, '_pv', nr)}; }}"
+            return f"{{ uint16_t _pv = R16(c->rsp); c->rsp += 2ULL; {write_op(ops[0], 16, '_pv', nr)}; }}"
         if is_arch32:
             return f"{{ uint32_t _pv = pop32(c); {write_op(ops[0], 32, '_pv', nr)}; }}"
         return f"{{ uint64_t _pv = pop64(c); {write_op(ops[0], 64, '_pv', nr)}; }}"
@@ -3145,10 +3164,23 @@ def lift_insn(
             return "c->rsp = (uint32_t)c->rbp; c->rbp = pop32(c);"
         return "c->rsp = c->rbp; c->rbp = pop64(c);"
     if m == "enter":
-        sz = parse_imm(ops[0]) or 0
+        sz = (parse_imm(ops[0]) or 0) & 0xFFFF
+        lvl = (parse_imm(ops[1]) or 0) & 0x1F if len(ops) > 1 else 0
         if is_arch32:
-            return f"push32(c, (uint32_t)c->rbp); c->rbp = (uint32_t)c->rsp; c->rsp = (uint32_t)(c->rsp - 0x{sz & 0xFFFF:x}U);"
-        return f"push64(c, c->rbp); c->rbp = c->rsp; c->rsp -= 0x{sz & 0xFFFF:x}ULL;"
+            if lvl == 0:
+                return f"push32(c, (uint32_t)c->rbp); c->rbp = (uint32_t)c->rsp; c->rsp = (uint32_t)(c->rsp - 0x{sz:x}U);"
+            return (
+                f"{{ push32(c, (uint32_t)c->rbp); uint32_t _ft = (uint32_t)c->rsp; "
+                f"for (int _l = 1; _l < {lvl}; _l++) {{ c->rbp = (uint32_t)(c->rbp - 4U); push32(c, R32((uint32_t)c->rbp)); }} "
+                f"push32(c, _ft); c->rbp = _ft; c->rsp = (uint32_t)(c->rsp - 0x{sz:x}U); }}"
+            )
+        if lvl == 0:
+            return f"push64(c, c->rbp); c->rbp = c->rsp; c->rsp -= 0x{sz:x}ULL;"
+        return (
+            f"{{ push64(c, c->rbp); uint64_t _ft = c->rsp; "
+            f"for (int _l = 1; _l < {lvl}; _l++) {{ c->rbp -= 8ULL; push64(c, R64(c->rbp)); }} "
+            f"push64(c, _ft); c->rbp = _ft; c->rsp -= 0x{sz:x}ULL; }}"
+        )
     if m in ("pushad", "pusha", "pushal"):
         return "{ uint32_t _sp=(uint32_t)c->rsp; push32(c,(uint32_t)c->rax); push32(c,(uint32_t)c->rcx); push32(c,(uint32_t)c->rdx); push32(c,(uint32_t)c->rbx); push32(c,_sp); push32(c,(uint32_t)c->rbp); push32(c,(uint32_t)c->rsi); push32(c,(uint32_t)c->rdi); }"
     if m in ("popad", "popa", "popal"):
@@ -3230,7 +3262,8 @@ def lift_insn(
         return f"if ({cond}) {{ rt_tailcall(c, 0x{t:x}ULL); return; }}"
     if m in ("loop", "loope", "loopz", "loopne", "loopnz"):
         t = parse_imm(ops[0])
-        cond = "(--c->rcx != 0)" if m == "loop" else ("(--c->rcx != 0 && c->zf)" if m in ("loope", "loopz") else "(--c->rcx != 0 && !c->zf)")
+        dec = "((c->rcx = (uint32_t)(c->rcx - 1U)) != 0)" if is_arch32 else "(--c->rcx != 0)"
+        cond = dec if m == "loop" else (f"({dec} && c->zf)" if m in ("loope", "loopz") else f"({dec} && !c->zf)")
         if t in local_addrs:
             return f"if ({cond}) goto L_{t:x};"
         if direct_addrs and t in direct_addrs:
@@ -3462,23 +3495,23 @@ def lift_insn(
         w = infer_width(ops, nr, 64)
         s = read_op(ops[0], w, nr)
         if w == 64:
-            return f"{{ __int128 _num = ((__int128)(int64_t)c->rdx << 64) | (__uint128_t)c->rax; int64_t _d = (int64_t)({s}); c->rax = (uint64_t)(int64_t)(_num / _d); c->rdx = (uint64_t)(int64_t)(_num % _d); }}"
+            return f"{{ __int128 _num = (__int128)(((__uint128_t)c->rdx << 64) | (__uint128_t)c->rax); int64_t _d = (int64_t)({s}); if (_d == 0) {{ fprintf(stderr, \"x64-mac-recomp: idiv64 by 0\\n\"); abort(); }} c->rax = (uint64_t)(int64_t)(_num / _d); c->rdx = (uint64_t)(int64_t)(_num % _d); }}"
         if w == 32:
-            return f"{{ int64_t _num = ((int64_t)(int32_t)GET32(c->rdx) << 32) | (uint64_t)GET32(c->rax); int32_t _d = (int32_t)({s}); SET32(c->rax, (int32_t)(_num / _d)); SET32(c->rdx, (int32_t)(_num % _d)); }}"
+            return f"{{ int64_t _num = (int64_t)(((uint64_t)GET32(c->rdx) << 32) | (uint64_t)GET32(c->rax)); int32_t _d = (int32_t)({s}); if (_d == 0) {{ fprintf(stderr, \"x64-mac-recomp: idiv32 by 0\\n\"); abort(); }} SET32(c->rax, (int32_t)(_num / _d)); SET32(c->rdx, (int32_t)(_num % _d)); }}"
         if w == 16:
-            return f"{{ int32_t _num = ((int32_t)(int16_t)GET16(c->rdx) << 16) | (uint32_t)GET16(c->rax); int16_t _d = (int16_t)({s}); SET16(c->rax, (int16_t)(_num / _d)); SET16(c->rdx, (int16_t)(_num % _d)); }}"
-        return f"{{ int16_t _num = (int16_t)GET16(c->rax); int8_t _d = (int8_t)({s}); SET8L(c->rax, (int8_t)(_num / _d)); SET8H(c->rax, (int8_t)(_num % _d)); }}"
+            return f"{{ int32_t _num = (int32_t)(((uint32_t)GET16(c->rdx) << 16) | (uint32_t)GET16(c->rax)); int16_t _d = (int16_t)({s}); if (_d == 0) {{ fprintf(stderr, \"x64-mac-recomp: idiv16 by 0\\n\"); abort(); }} SET16(c->rax, (int16_t)(_num / _d)); SET16(c->rdx, (int16_t)(_num % _d)); }}"
+        return f"{{ int16_t _num = (int16_t)GET16(c->rax); int8_t _d = (int8_t)({s}); if (_d == 0) {{ fprintf(stderr, \"x64-mac-recomp: idiv8 by 0\\n\"); abort(); }} SET8L(c->rax, (int8_t)(_num / _d)); SET8H(c->rax, (int8_t)(_num % _d)); }}"
 
     if m == "div":
         w = infer_width(ops, nr, 64)
         s = read_op(ops[0], w, nr)
         if w == 64:
-            return f"{{ __uint128_t _num = ((__uint128_t)c->rdx << 64) | (__uint128_t)c->rax; uint64_t _d = ({s}); c->rax = (uint64_t)(_num / _d); c->rdx = (uint64_t)(_num % _d); }}"
+            return f"{{ __uint128_t _num = ((__uint128_t)c->rdx << 64) | (__uint128_t)c->rax; uint64_t _d = ({s}); if (_d == 0) {{ fprintf(stderr, \"x64-mac-recomp: div64 by 0\\n\"); abort(); }} c->rax = (uint64_t)(_num / _d); c->rdx = (uint64_t)(_num % _d); }}"
         if w == 32:
-            return f"{{ uint64_t _num = ((uint64_t)GET32(c->rdx) << 32) | (uint64_t)GET32(c->rax); uint32_t _d = (uint32_t)({s}); SET32(c->rax, (uint32_t)(_num / _d)); SET32(c->rdx, (uint32_t)(_num % _d)); }}"
+            return f"{{ uint64_t _num = ((uint64_t)GET32(c->rdx) << 32) | (uint64_t)GET32(c->rax); uint32_t _d = (uint32_t)({s}); if (_d == 0) {{ fprintf(stderr, \"x64-mac-recomp: div32 by 0\\n\"); abort(); }} SET32(c->rax, (uint32_t)(_num / _d)); SET32(c->rdx, (uint32_t)(_num % _d)); }}"
         if w == 16:
-            return f"{{ uint32_t _num = ((uint32_t)GET16(c->rdx) << 16) | (uint32_t)GET16(c->rax); uint16_t _d = (uint16_t)({s}); SET16(c->rax, (uint16_t)(_num / _d)); SET16(c->rdx, (uint16_t)(_num % _d)); }}"
-        return f"{{ uint16_t _num = GET16(c->rax); uint8_t _d = (uint8_t)({s}); SET8L(c->rax, (uint8_t)(_num / _d)); SET8H(c->rax, (uint8_t)(_num % _d)); }}"
+            return f"{{ uint32_t _num = ((uint32_t)GET16(c->rdx) << 16) | (uint32_t)GET16(c->rax); uint16_t _d = (uint16_t)({s}); if (_d == 0) {{ fprintf(stderr, \"x64-mac-recomp: div16 by 0\\n\"); abort(); }} SET16(c->rax, (uint16_t)(_num / _d)); SET16(c->rdx, (uint16_t)(_num % _d)); }}"
+        return f"{{ uint16_t _num = GET16(c->rax); uint8_t _d = (uint8_t)({s}); if (_d == 0) {{ fprintf(stderr, \"x64-mac-recomp: div8 by 0\\n\"); abort(); }} SET8L(c->rax, (uint8_t)(_num / _d)); SET8H(c->rax, (uint8_t)(_num % _d)); }}"
 
     # Shifts / rotates
     if m in ("shl", "sal", "shr", "sar", "rol", "ror"):
@@ -3533,16 +3566,18 @@ def lift_insn(
         cmask = 63 if w == 64 else 31
         if m == "shld":
             return (
-                f"{{ uint64_t _cnt = ({cnt}) & {cmask}U; if (_cnt) {{ "
+                f"{{ uint64_t _cnt = ({cnt}) & {cmask}U; if (_cnt && _cnt < {w}) {{ "
                 f"uint64_t _a = {d}, _b = {s}; "
-                f"uint64_t _r = (_cnt >= {w}) ? 0 : ((_a << _cnt) | (_b >> ({w} - _cnt))); "
-                f"uint8_t _cf = (uint8_t)((_a >> ({w} - _cnt)) & 1); f_logic(c, _r, {w}); c->cf = _cf; {write_op(ops[0], w, '_r', nr)}; }} }}"
+                f"uint64_t _r = (_a << _cnt) | (_b >> ({w} - _cnt)); "
+                f"uint8_t _cf = (uint8_t)((_a >> ({w} - _cnt)) & 1); f_logic(c, _r, {w}); c->cf = _cf; "
+                f"if (_cnt == 1) c->of = (uint8_t)(((_r ^ _a) >> ({w} - 1)) & 1); {write_op(ops[0], w, '_r', nr)}; }} }}"
             )
         return (
-            f"{{ uint64_t _cnt = ({cnt}) & {cmask}U; if (_cnt) {{ "
+            f"{{ uint64_t _cnt = ({cnt}) & {cmask}U; if (_cnt && _cnt < {w}) {{ "
             f"uint64_t _a = {d}, _b = {s}; "
-            f"uint64_t _r = (_cnt >= {w}) ? 0 : ((_a >> _cnt) | (_b << ({w} - _cnt))); "
-            f"uint8_t _cf = (uint8_t)((_a >> (_cnt - 1)) & 1); f_logic(c, _r, {w}); c->cf = _cf; {write_op(ops[0], w, '_r', nr)}; }} }}"
+            f"uint64_t _r = (_a >> _cnt) | (_b << ({w} - _cnt)); "
+            f"uint8_t _cf = (uint8_t)((_a >> (_cnt - 1)) & 1); f_logic(c, _r, {w}); c->cf = _cf; "
+            f"if (_cnt == 1) c->of = (uint8_t)(((_r ^ _a) >> ({w} - 1)) & 1); {write_op(ops[0], w, '_r', nr)}; }} }}"
         )
 
     if m == "crc32":
@@ -3699,41 +3734,42 @@ def lift_insn(
 
     # String ops (movs*, stos*, cmps*, scas*) — never match SSE2 movsd/cmpsd with xmm operands!
     has_xmm_op = any(op in REG_INFO and REG_INFO[op][2] == "xmm" for op in ops)
+    cx_expr = "(c->rcx = (uint32_t)c->rcx)" if is_arch32 else "c->rcx"
     if not has_xmm_op and m in ("movsb", "movsw", "movsd", "movsq") and (len(ops) == 0 or "ptr" in ops[0]):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
         step = f"{{ W{bits}(c->rdi, R{bits}(c->rsi)); int64_t _d = c->df ? -{sz} : {sz}; c->rsi += _d; c->rdi += _d; }}"
-        return f"while (c->rcx) {{ {step} c->rcx--; }}" if pfx == "rep" else step
+        return f"while ({cx_expr}) {{ {step} c->rcx--; }}" if pfx == "rep" else step
     if m in ("stosb", "stosw", "stosd", "stosq"):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
         val = {8: "GET8L(c->rax)", 16: "GET16(c->rax)", 32: "GET32(c->rax)", 64: "c->rax"}[bits]
         step = f"{{ W{bits}(c->rdi, {val}); c->rdi += c->df ? -{sz} : {sz}; }}"
-        return f"while (c->rcx) {{ {step} c->rcx--; }}" if pfx == "rep" else step
+        return f"while ({cx_expr}) {{ {step} c->rcx--; }}" if pfx == "rep" else step
     if m in ("lodsb", "lodsw", "lodsd", "lodsq"):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
         set_ax = {8: "SET8L(c->rax, _v)", 16: "SET16(c->rax, _v)", 32: "SET32(c->rax, _v)", 64: "c->rax = _v"}[bits]
         step = f"{{ uint{bits}_t _v = R{bits}(c->rsi); {set_ax}; c->rsi += c->df ? -{sz} : {sz}; }}"
-        return f"while (c->rcx) {{ {step} c->rcx--; }}" if pfx == "rep" else step
+        return f"while ({cx_expr}) {{ {step} c->rcx--; }}" if pfx == "rep" else step
     if m in ("scasb", "scasw", "scasd", "scasq"):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
         val = {8: "GET8L(c->rax)", 16: "GET16(c->rax)", 32: "GET32(c->rax)", 64: "c->rax"}[bits]
         step = f"f_sub(c, {val}, R{bits}(c->rdi), {bits}); c->rdi += c->df ? -{sz} : {sz};"
         if pfx in ("rep", "repe", "repz"):
-            return f"while (c->rcx) {{ {step} c->rcx--; if (!c->zf) break; }}"
+            return f"while ({cx_expr}) {{ {step} c->rcx--; if (!c->zf) break; }}"
         if pfx in ("repne", "repnz"):
-            return f"while (c->rcx) {{ {step} c->rcx--; if (c->zf) break; }}"
+            return f"while ({cx_expr}) {{ {step} c->rcx--; if (c->zf) break; }}"
         return f"{{ {step} }}"
     if not has_xmm_op and m in ("cmpsb", "cmpsw", "cmpsd", "cmpsq") and (len(ops) == 0 or "ptr" in ops[0]):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
         step = f"f_sub(c, R{bits}(c->rsi), R{bits}(c->rdi), {bits}); int64_t _d = c->df ? -{sz} : {sz}; c->rsi += _d; c->rdi += _d;"
         if pfx in ("rep", "repe", "repz"):
-            return f"while (c->rcx) {{ {step} c->rcx--; if (!c->zf) break; }}"
+            return f"while ({cx_expr}) {{ {step} c->rcx--; if (!c->zf) break; }}"
         if pfx in ("repne", "repnz"):
-            return f"while (c->rcx) {{ {step} c->rcx--; if (c->zf) break; }}"
+            return f"while ({cx_expr}) {{ {step} c->rcx--; if (c->zf) break; }}"
         return f"{{ {step} }}"
 
     # CPUID / RDTSC

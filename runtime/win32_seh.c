@@ -632,7 +632,7 @@ int rt_seh_memory_fault(CPU64 *c, uint64_t fn_va, uint64_t fault_va, int is_writ
     if (!seh_unwind_leaf(fn_va, ctx_va)) return 0;
     c->rsp = (c->rsp - 0x100ULL) & ~15ULL;
     int retry = seh_dispatch(c, exc_rec, ctx_buf);
-    *c = saved;
+    if (!retry) *c = saved;
     return retry;
 }
 

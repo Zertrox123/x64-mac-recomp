@@ -115,7 +115,11 @@ def prepare_macho64_modules(paths: List[str], out_dir: str) -> dict:
 
     pos = 32
     for _ in range(ncmds):
+        if pos + 8 > len(raw):
+            break
         cmd, cmdsize = struct.unpack_from("<II", raw, pos)
+        if cmdsize < 8 or pos + cmdsize > len(raw):
+            break
         if cmd == LC_SEGMENT_64:
             segname_b, vmaddr, vmsize, fileoff, filesize, _mp, _ip, nsects, _fl = struct.unpack_from(
                 "<16sQQQQIIII", raw, pos + 8
@@ -215,7 +219,7 @@ def prepare_macho64_modules(paths: List[str], out_dir: str) -> dict:
             n_strx, n_type, n_sect, _n_desc, n_value = struct.unpack_from("<IBBHQ", raw, symoff + i * 16)
             nm = read_cstr(raw, stroff + n_strx)
             syms.append((nm, n_type, n_sect, n_value))
-            if (n_type & 0x0E) == 0x0E and n_value >= min_va and n_value < max_va:
+            if (n_type & 0xE0) == 0 and (n_type & 0x0E) == 0x0E and n_value >= min_va and n_value < max_va:
                 rebased = n_value + vma_delta
                 if nm == "_main":
                     main_sym = rebased
@@ -311,7 +315,7 @@ def prepare_macho64_modules(paths: List[str], out_dir: str) -> dict:
                 (_sz, page_size, ptr_fmt, seg_off, _max_vp, page_cnt) = struct.unpack_from("<IHHQI H", raw, sib)
                 for pi in range(page_cnt):
                     pstart = struct.unpack_from("<H", raw, sib + 22 + pi * 2)[0]
-                    if pstart == 0xFFFF:
+                    if pstart == 0xFFFF or (pstart & 0x8000):
                         continue
                     cur = seg_off + pi * page_size + pstart
                     # Map file offset -> guest memory offset via matching segment

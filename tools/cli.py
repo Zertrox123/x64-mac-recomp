@@ -157,6 +157,8 @@ def parse_user_path(raw: str) -> str:
     raw = raw.strip()
     if not raw:
         return ""
+    if os.path.exists(os.path.expanduser(raw)):
+        return os.path.expanduser(raw)
     try:
         parts = shlex.split(raw)
         if len(parts) == 1:

@@ -222,6 +222,8 @@ def parse_elf64(path: str, base_cursor: int, is_main: bool) -> Tuple[ElfModule, 
     for p_vaddr, _p_memsz, p_offset, p_filesz, _p_flags in load_segs:
         dst = p_vaddr - vaddr_min
         if p_filesz > 0:
+            if p_offset + p_filesz > len(raw) or p_filesz > _p_memsz or dst + p_filesz > len(mem):
+                raise ValueError(f"{os.path.basename(path)}: PT_LOAD segment out of bounds")
             mem[dst : dst + p_filesz] = raw[p_offset : p_offset + p_filesz]
 
     mod = ElfModule(
@@ -322,10 +324,11 @@ def parse_elf64(path: str, base_cursor: int, is_main: bool) -> Tuple[ElfModule, 
 
 def parse_rela_table(mod: ElfModule, table_va: int, table_sz: int, ent_sz: int = 24) -> List[Tuple[int, int, int, int]]:
     out = []
-    if not table_va or not table_sz:
+    if not table_va or not table_sz or ent_sz <= 0:
         return out
     off = mod.vaddr_to_off(mod.base + table_va)
-    for pos in range(off, off + table_sz, ent_sz):
+    end = min(off + table_sz, len(mod.mem))
+    for pos in range(off, end - (ent_sz - 1), ent_sz):
         r_offset, r_info, r_addend = struct.unpack_from("<QQq", mod.mem, pos)
         r_sym = r_info >> 32
         r_type = r_info & 0xFFFFFFFF
@@ -362,7 +365,7 @@ def prepare_modules(elf_paths: List[str], out_dir: str) -> dict:
                 continue
             if sym.bind not in (STB_GLOBAL, STB_WEAK, STB_GNU_UNIQUE):
                 continue
-            addr = (mod.base + sym.value) if sym.stype != STT_TLS else sym.value
+            addr = sym.value if (sym.stype == STT_TLS or sym.shndx == 0xFFF1) else (mod.base + sym.value)
             prev = global_exports.get(sym.name)
             if prev is None or (prev[1] == STB_WEAK and sym.bind != STB_WEAK):
                 global_exports[sym.name] = (addr, sym.bind, sym.stype, sym.size, mod.name, mod.tls_mod_id, mod.tls_tpoff)

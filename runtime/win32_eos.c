@@ -574,12 +574,12 @@ static void w_eos_generic(CPU64 *c, void *ud) {
         c->rax = 0;
         return;
     }
-    if (!desc->resolved) {
+    if (!__atomic_load_n(&desc->resolved, __ATOMIC_ACQUIRE)) {
         void *dl = eos_dl();
         pthread_mutex_lock(&g_eos_mu);
-        if (!desc->resolved) {
+        if (!__atomic_load_n(&desc->resolved, __ATOMIC_RELAXED)) {
             desc->native_fn = dl ? dlsym(dl, desc->name) : NULL;
-            desc->resolved = 1;
+            __atomic_store_n(&desc->resolved, 1, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&g_eos_mu);
     }

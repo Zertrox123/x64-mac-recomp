@@ -179,30 +179,37 @@ static void w_stdio_common_vsscanf(CPU64 *c, void *ud) {
     (void)ud;
     /* (opts, buf, len, fmt, locale, va_list) — handles common %d/%u/%lld/%f/%lf/%x/%s */
     const char *s = (const char *)(uintptr_t)c->rdx;
+    const char *s_end = (c->r8 == ~0ULL) ? NULL : (s + (size_t)c->r8);
     const char *fmt = (const char *)(uintptr_t)c->r9;
     uint64_t va = win64_arg_i(c, 5);
     if (!s || !fmt) { c->rax = (uint64_t)-1LL; return; }
     int matched = 0;
     uint64_t slot = 0;
-    while (*fmt && *s) {
-        if (isspace((unsigned char)*fmt)) { while (isspace((unsigned char)*s)) s++; fmt++; continue; }
+    while (*fmt && (!s_end || s < s_end) && *s) {
+        if (isspace((unsigned char)*fmt)) { while ((!s_end || s < s_end) && isspace((unsigned char)*s)) s++; fmt++; continue; }
         if (*fmt != '%') { if (*s != *fmt) break; s++; fmt++; continue; }
         fmt++;
+        if (*fmt == '%') { if (*s != '%') break; s++; fmt++; continue; }
+        int suppress = 0;
+        if (*fmt == '*') { suppress = 1; fmt++; }
+        size_t width = 0;
+        while (*fmt >= '0' && *fmt <= '9') { width = width * 10 + (size_t)(*fmt - '0'); fmt++; }
         int is_l = 0, is_ll = 0;
         if (*fmt == 'l') { is_l = 1; fmt++; if (*fmt == 'l') { is_ll = 1; fmt++; } }
         char conv = *fmt ? *fmt++ : 0;
-        uint64_t ptr = va ? R64(va + (slot++) * 8ULL) : 0;
+        if (!conv) break;
+        uint64_t ptr = (!suppress && va) ? R64(va + (slot++) * 8ULL) : 0;
         char *end = NULL;
         if (conv == 'd' || conv == 'i') {
             long long v = strtoll(s, &end, conv == 'i' ? 0 : 10);
             if (end == s) break;
             if (ptr) { if (is_ll) W64(ptr, (uint64_t)v); else W32(ptr, (uint32_t)v); }
-            s = end; matched++;
+            s = end; if (!suppress) matched++;
         } else if (conv == 'u' || conv == 'x' || conv == 'X') {
             unsigned long long v = strtoull(s, &end, conv == 'u' ? 10 : 16);
             if (end == s) break;
             if (ptr) { if (is_ll) W64(ptr, v); else W32(ptr, (uint32_t)v); }
-            s = end; matched++;
+            s = end; if (!suppress) matched++;
         } else if (conv == 'f' || conv == 'g' || conv == 'e') {
             double v = strtod(s, &end);
             if (end == s) break;
@@ -210,15 +217,15 @@ static void w_stdio_common_vsscanf(CPU64 *c, void *ud) {
                 if (is_l) { uint64_t u; memcpy(&u, &v, 8); W64(ptr, u); }
                 else { float fv = (float)v; uint32_t u; memcpy(&u, &fv, 4); W32(ptr, u); }
             }
-            s = end; matched++;
+            s = end; if (!suppress) matched++;
         } else if (conv == 's') {
-            while (isspace((unsigned char)*s)) s++;
+            while ((!s_end || s < s_end) && isspace((unsigned char)*s)) s++;
             char *dst = (char *)(uintptr_t)ptr;
-            int k = 0;
-            while (*s && !isspace((unsigned char)*s)) { if (dst) dst[k++] = *s; s++; }
+            size_t k = 0;
+            while ((!s_end || s < s_end) && *s && !isspace((unsigned char)*s) && (!width || k < width)) { if (dst) dst[k++] = *s; else k++; s++; }
             if (dst) dst[k] = '\0';
             if (k == 0) break;
-            matched++;
+            if (!suppress) matched++;
         } else break;
     }
     c->rax = (uint64_t)(int64_t)matched;
@@ -235,14 +242,23 @@ static void w_ftelli64(CPU64 *c, void *ud) {
     c->rax = (uint64_t)(int64_t)(f ? ftello(f) : -1);
 }
 static void w_crt_close(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)close((int)c->rcx); }
+static int win_open_mode(int wf, uint32_t pmode) {
+    if (!(wf & 0x0100)) return 0;
+    if (!pmode) return 0644;
+    int m = 0;
+    if (pmode & 0x0100) m |= 0444;
+    if (pmode & 0x0080) m |= 0200;
+    return m ? m : 0644;
+}
 static void w_crt_open(CPU64 *c, void *ud) {
     (void)ud;
     char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
     int wf = (int)c->rdx, pf = (wf & 3);
     if (wf & 0x0100) pf |= O_CREAT;
     if (wf & 0x0200) pf |= O_TRUNC;
+    if (wf & 0x0400) pf |= O_EXCL;
     if (wf & 0x0008) pf |= O_APPEND;
-    c->rax = (uint64_t)(int64_t)open(px, pf, 0644);
+    c->rax = (uint64_t)(int64_t)open(px, pf, win_open_mode(wf, (uint32_t)c->r8));
 }
 static void w_crt_wopen(CPU64 *c, void *ud) {
     (void)ud;
@@ -252,8 +268,9 @@ static void w_crt_wopen(CPU64 *c, void *ud) {
     int wf = (int)c->rdx, pf = (wf & 3);
     if (wf & 0x0100) pf |= O_CREAT;
     if (wf & 0x0200) pf |= O_TRUNC;
+    if (wf & 0x0400) pf |= O_EXCL;
     if (wf & 0x0008) pf |= O_APPEND;
-    c->rax = (uint64_t)(int64_t)open(px, pf, 0644);
+    c->rax = (uint64_t)(int64_t)open(px, pf, win_open_mode(wf, (uint32_t)c->r8));
 }
 static void w_crt_lseek(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(int64_t)lseek((int)c->rcx, (off_t)(int32_t)c->rdx, (int)c->r8); }
 static void w_crt_fileno(CPU64 *c, void *ud) { (void)ud; FILE *f = win32_file_ptr(c->rcx); c->rax = (uint64_t)(int64_t)(f ? fileno(f) : -1); }
@@ -416,6 +433,27 @@ static void w_stat64(CPU64 *c, void *ud) {
     struct stat st;
     if (stat(px, &st) != 0) { c->rax = (uint64_t)-1LL; return; }
     if (c->rdx) write_win_stat64i32(c->rdx, &st, 1);
+    c->rax = 0;
+}
+static void w_wstat32i64(CPU64 *c, void *ud) {
+    (void)ud;
+    char u8[1024], px[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
+    win32_path_to_posix(u8, px, sizeof(px));
+    struct stat st;
+    if (stat(px, &st) != 0) { c->rax = (uint64_t)-1LL; return; }
+    if (c->rdx) {
+        uint64_t out = c->rdx;
+        memset((void *)(uintptr_t)out, 0, 48);
+        W32(out + 0, (uint32_t)st.st_dev);
+        W16(out + 4, (uint16_t)st.st_ino);
+        W16(out + 6, (uint16_t)st.st_mode);
+        W16(out + 8, (uint16_t)st.st_nlink);
+        W64(out + 24, (uint64_t)st.st_size);
+        W32(out + 32, (uint32_t)st.st_atime);
+        W32(out + 36, (uint32_t)st.st_mtime);
+        W32(out + 40, (uint32_t)st.st_ctime);
+    }
     c->rax = 0;
 }
 static void w_wstat64(CPU64 *c, void *ud) {
@@ -1119,7 +1157,7 @@ static void w_wgetenv(CPU64 *c, void *ud) {
     char k[256]; win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, k, sizeof(k));
     const char *v = getenv(k);
     if (!v) { c->rax = 0; return; }
-    static uint16_t wv[2048];
+    static _Thread_local uint16_t wv[2048];
     win32_u8_to_w16(v, wv, 2048);
     c->rax = (uint64_t)(uintptr_t)wv;
 }
@@ -1256,7 +1294,17 @@ static void w_wcstoul_common(CPU64 *c, int mode) {
     else if (mode == 2) c->rax = (uint64_t)strtoull(u8, &end, base);
     else if (mode == 3) c->xmm[0].df[0] = strtod(u8, &end);
     else                c->xmm[0].f[0]  = strtof(u8, &end);
-    if (endp_va && end) W64(endp_va, c->rcx + (uint64_t)(end - u8) * 2ULL);
+    if (endp_va && end) {
+        size_t woff = 0, blen = (size_t)(end - u8);
+        for (size_t bi = 0; bi < blen; ) {
+            unsigned char b = (unsigned char)u8[bi];
+            if (b < 0x80) { bi += 1; woff += 1; }
+            else if ((b & 0xE0) == 0xC0) { bi += 2; woff += 1; }
+            else if ((b & 0xF0) == 0xE0) { bi += 3; woff += 1; }
+            else { bi += 4; woff += 2; }
+        }
+        W64(endp_va, c->rcx + (uint64_t)woff * 2ULL);
+    }
 }
 static void w_wcstoul(CPU64 *c, void *ud)  { (void)ud; w_wcstoul_common(c, 0); }
 static void w_wcstoll(CPU64 *c, void *ud)  { (void)ud; w_wcstoul_common(c, 1); }
@@ -1459,7 +1507,7 @@ void rt_register_win32_ucrt(void) {
     REG("_rmdir", w_crt_rmdir); REG("_wrmdir", w_crt_rmdir);
     REG("_access", w_crt_access); REG("_waccess", w_crt_waccess);
     REG("_stat64", w_stat64); REG("_stat64i32", w_stat64i32);
-    REG("_wstat64", w_wstat64); REG("_wstat64i32", w_wstat64i32); REG("_wstat32i64", w_wstat64);
+    REG("_wstat64", w_wstat64); REG("_wstat64i32", w_wstat64i32); REG("_wstat32i64", w_wstat32i64);
 
     /* UCRT Runtime / Startup */
     REG("_initterm_e", w_initterm_e);

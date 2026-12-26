@@ -195,11 +195,16 @@ static const char *mono_unity_corlib_dir(void) {
     if (!g_mono_bcl_dir[0] || !home || !*home || stat(src, &st) != 0 || st.st_size <= 0) return dir;
     char want[768];
     int n = snprintf(want, sizeof(want), "%s/Library/Caches", home);
+    if (n < 0 || (size_t)n >= sizeof(want)) return dir;
     mkdir(want, 0755);
-    n += snprintf(want + n, sizeof(want) - (size_t)n, "/x64-mac-recomp");
+    int m = snprintf(want + n, sizeof(want) - (size_t)n, "/x64-mac-recomp");
+    if (m < 0 || (size_t)m >= sizeof(want) - (size_t)n) return dir;
+    n += m;
     mkdir(want, 0755);
-    n += snprintf(want + n, sizeof(want) - (size_t)n, "/mono-corlib-%llx-%llx", (unsigned long long)st.st_size,
-                  (unsigned long long)st.st_mtimespec.tv_sec);
+    m = snprintf(want + n, sizeof(want) - (size_t)n, "/mono-corlib-%llx-%llx", (unsigned long long)st.st_size,
+                 (unsigned long long)st.st_mtimespec.tv_sec);
+    if (m < 0 || (size_t)m >= sizeof(want) - (size_t)n) return dir;
+    n += m;
     mkdir(want, 0755);
     snprintf(dst, sizeof(dst), "%s/mscorlib.dll", want);
     struct stat dt;
@@ -905,7 +910,7 @@ void mono_icall_bridge_call(uint64_t slot, const uint64_t *gprs, const Xmm128 *f
                 w64_put_slot(c, frame_rsp, win_slot++, gv, 0, (Xmm128){0});
             }
         }
-    } else {
+    } else if (!sret_va) {
         c->rcx = gprs[0]; c->rdx = gprs[1]; c->r8 = gprs[2]; c->r9 = gprs[3];
         for (int i = 0; i < 4; i++) c->xmm[i] = fprs[i];
         for (int i = 4; i < 8; i++) W64(frame_rsp + 0x20ULL + (uint64_t)(i - 4) * 8ULL, gprs[i]);
@@ -1719,8 +1724,7 @@ void rt_register_mono_bridge64(void) {
     REG("mono_unity_domain_set_config", m_unity_domain_set_config, NULL);
     REG("mono_add_internal_call", m_add_internal_call, NULL);
 
-    /* Unity-fork Mono aliases & adapters */
-    ALIAS("g_free", "mono_free");
+    /* Unity-fork Mono aliases & adapters (do not overwrite GLib g_free registered by cairo_pango64) */
     ALIAS("mono_unity_g_free", "mono_free");
     REG("unity_mono_method_is_generic", m_unity_method_is_generic, NULL);
     REG("unity_mono_method_is_inflated", m_unity_method_is_inflated, NULL);

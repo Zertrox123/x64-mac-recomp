@@ -969,11 +969,13 @@ static void g32_CreateCompatibleBitmap(CPU64 *c, void *ud) {
 static void g32_CreateDIBSection(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t bmi = x86_arg(c, 1), ppv = x86_arg(c, 3); stdcall_clean(c, 6);
-    int w = bmi ? (int)(int32_t)R32(bmi + 4) : 64;
-    int h = bmi ? (int)(int32_t)R32(bmi + 8) : 64;
-    if (h < 0) h = -h;
-    if (w < 1) w = 1;
-    if (h < 1) h = 1;
+    int64_t w64 = bmi ? (int64_t)(int32_t)R32(bmi + 4) : 64;
+    int64_t h64 = bmi ? (int64_t)(int32_t)R32(bmi + 8) : 64;
+    if (h64 < 0) h64 = -h64;
+    if (w64 < 1) w64 = 1;
+    if (h64 < 1) h64 = 1;
+    if (w64 > 16384 || h64 > 16384) { c->rax = 0; return; }
+    int w = (int)w64, h = (int)h64;
     uint32_t hobj = gdi_alloc_handle(GDI32_BITMAP);
     Gdi32Obj *o = gdi_from_handle(hobj);
     if (o) {
@@ -1117,20 +1119,22 @@ static void g32_StretchDIBits(CPU64 *c, void *ud) {
     int dx = (int)(int32_t)x86_arg(c, 1), dy = (int)(int32_t)x86_arg(c, 2);
     int dw = (int)(int32_t)x86_arg(c, 3), dh = (int)(int32_t)x86_arg(c, 4);
     int sw = (int)(int32_t)x86_arg(c, 7), sh = (int)(int32_t)x86_arg(c, 8);
-    uint32_t bits_p = x86_arg(c, 9);
+    uint32_t bits_p = x86_arg(c, 9), bmi_p = x86_arg(c, 10);
     stdcall_clean(c, 13);
     int surf_w = 0, surf_h = 0;
     uint32_t *dp = dc_get_surface(dc_from_hdc(ddc), &surf_w, &surf_h);
     if (!dp || !bits_p || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) { c->rax = 0; return; }
+    int bpp = bmi_p ? (int)R16(bmi_p + 14) : 32;
+    if (bpp != 32) { c->rax = 0; return; }
     const uint32_t *sp = (const uint32_t *)RT_PTR(bits_p);
     for (int y = 0; y < dh; y++) {
         int ty = dy + y;
         if (ty < 0 || ty >= surf_h) continue;
-        int fy = (y * sh) / dh;
+        int fy = (int)(((int64_t)y * sh) / dh);
         for (int x = 0; x < dw; x++) {
             int tx = dx + x;
             if (tx < 0 || tx >= surf_w) continue;
-            int fx = (x * sw) / dw;
+            int fx = (int)(((int64_t)x * sw) / dw);
             dp[(size_t)ty * (size_t)surf_w + (size_t)tx] = sp[(size_t)fy * (size_t)sw + (size_t)fx] | 0xFF000000U;
         }
     }
@@ -1315,6 +1319,8 @@ static void g32_GetDIBits(CPU64 *c, void *ud) {
     stdcall_clean(c, 7);
     Gdi32Obj *o = gdi_from_handle(hbmp);
     if (!o || o->kind != GDI32_BITMAP || !o->pixels || o->w <= 0 || o->h <= 0) { c->rax = 0; return; }
+    int32_t bh = bmi ? (int32_t)R32(bmi + 8) : o->h;
+    int top_down = (bh < 0);
     if (bmi) {
         W32(bmi + 4, (uint32_t)o->w);
         W32(bmi + 8, (uint32_t)o->h);
@@ -1323,8 +1329,6 @@ static void g32_GetDIBits(CPU64 *c, void *ud) {
         W32(bmi + 20, (uint32_t)o->w * (uint32_t)o->h * 4U);
     }
     if (!bits) { c->rax = 1; return; }
-    int32_t bh = bmi ? (int32_t)R32(bmi + 8) : o->h;
-    int top_down = (bh < 0);
     uint32_t copied = 0;
     for (uint32_t row = 0; row < lines; row++) {
         int y = (int)(start + row);

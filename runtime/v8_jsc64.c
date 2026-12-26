@@ -103,6 +103,7 @@ struct V8Context {
     JSGlobalContextRef jsc;
     uint64_t           sec_token; /* tagged V8Addr */
     uint64_t           global_addr;
+    uint64_t           ctx_obj_addr;
     V8Tmpl            *global_tmpl;
 };
 
@@ -449,7 +450,9 @@ static void v8_record_exception(V8Isolate *iso, JSContextRef ctx, JSValueRef exc
         }
     }
     uint64_t exc_addr = v8_wrap_jsv(iso, ctx, exc);
+    v8_pin_addr(exc_addr);
     if (iso->tc_top) {
+        if (iso->tc_top->exc_addr) v8_unpin_addr(iso->tc_top->exc_addr);
         iso->tc_top->exc_addr = exc_addr;
         free(iso->tc_top->msg_str);
         iso->tc_top->msg_str = jsc_val_to_cstr(ctx, exc, NULL);
@@ -931,9 +934,12 @@ static void v8_Isolate_GetCurrentContext(CPU64 *c, void *ud) {
     if (!iso) iso = g_cur_iso;
     V8Context *ctx = (iso && iso->ctx_depth > 0) ? iso->ctx_stack[iso->ctx_depth - 1] : (iso ? iso->default_ctx : NULL);
     if (!ctx) { ret_sret64(c, c->rdx, 0); return; }
-    V8Obj *co = v8_alloc_obj(g_map_obj, V8K_CTX);
-    co->aux = ctx;
-    ret_sret64(c, c->rdx, v8_alloc_handle(iso, v8_tag(co)));
+    if (!ctx->ctx_obj_addr) {
+        V8Obj *co = v8_alloc_obj(g_map_obj, V8K_CTX);
+        co->aux = ctx;
+        ctx->ctx_obj_addr = v8_tag(co);
+    }
+    ret_sret64(c, c->rdx, v8_alloc_handle(iso, ctx->ctx_obj_addr));
 }
 static void v8_Isolate_ThrowException(CPU64 *c, void *ud) {
     (void)ud;
@@ -1006,22 +1012,21 @@ static void v8_GlobalizeReference(CPU64 *c, void *ud) {
     uint64_t src = c->rdx;
     if (!iso || !src) { c->rax = 0; return; }
     uint64_t val = R64(src);
+    pthread_mutex_lock(&g_v8_mu);
     for (uint32_t i = 0; i < V8_MAX_GLOBALS; i++) {
         uint32_t idx = (iso->global_hint + i) % V8_MAX_GLOBALS;
         if (!iso->global_used[idx]) {
             iso->global_used[idx] = 1;
             iso->globals[idx] = val;
             V8Obj *po = v8_untag(val);
-            if (po) {
-                pthread_mutex_lock(&g_v8_mu);
-                po->pin_count++;
-                pthread_mutex_unlock(&g_v8_mu);
-            }
+            if (po) po->pin_count++;
             iso->global_hint = (idx + 1) % V8_MAX_GLOBALS;
+            pthread_mutex_unlock(&g_v8_mu);
             c->rax = (uint64_t)(uintptr_t)&iso->globals[idx];
             return;
         }
     }
+    pthread_mutex_unlock(&g_v8_mu);
     c->rax = 0;
 }
 static void v8_DisposeGlobal(CPU64 *c, void *ud) {
@@ -1031,15 +1036,13 @@ static void v8_DisposeGlobal(CPU64 *c, void *ud) {
     if (!iso || !gptr) return;
     uintptr_t base = (uintptr_t)iso->globals;
     if (gptr >= base && gptr < base + V8_MAX_GLOBALS * sizeof(uint64_t)) {
+        pthread_mutex_lock(&g_v8_mu);
         uint32_t idx = (uint32_t)((gptr - base) / sizeof(uint64_t));
         V8Obj *po = v8_untag(iso->globals[idx]);
-        if (po) {
-            pthread_mutex_lock(&g_v8_mu);
-            if (po->pin_count > 0) po->pin_count--;
-            pthread_mutex_unlock(&g_v8_mu);
-        }
+        if (po && po->pin_count > 0) po->pin_count--;
         iso->global_used[idx] = 0;
         iso->globals[idx] = 0;
+        pthread_mutex_unlock(&g_v8_mu);
     }
 }
 
@@ -1138,11 +1141,13 @@ static void v8_Context_New(CPU64 *c, void *ud) {
         v8_apply_tmpl_props(iso, vctx->jsc, gobj, gt);
     }
     vctx->global_addr = v8_wrap_jsv(iso, vctx->jsc, gobj);
+    v8_pin_addr(vctx->global_addr);
     vctx->sec_token = iso->root_undef;
 
     V8Obj *co = v8_alloc_obj(g_map_obj, V8K_CTX);
     co->aux = vctx;
-    ret_sret64(c, sret, v8_alloc_handle(iso, v8_tag(co)));
+    vctx->ctx_obj_addr = v8_tag(co);
+    ret_sret64(c, sret, v8_alloc_handle(iso, vctx->ctx_obj_addr));
     tls_v8_cpu = prev_cpu;
 }
 static void v8_Context_Enter(CPU64 *c, void *ud) {
@@ -1756,9 +1761,13 @@ static void v8_ArrayBuffer_New(CPU64 *c, void *ud) {
     V8Isolate *iso = (V8Isolate *)(uintptr_t)c->rdx;
     V8BackingStore *bs = c->r8 ? (V8BackingStore *)(uintptr_t)R64(c->r8) : NULL;
     JSContextRef jsc = v8_active_jsc(iso, 0);
-    JSObjectRef ab = (jsc && bs && bs->data)
-        ? JSObjectMakeArrayBufferWithBytesNoCopy(jsc, bs->data, bs->byte_length, NULL, NULL, NULL)
-        : (jsc ? JSObjectMakeTypedArray(jsc, kJSTypedArrayTypeUint8Array, 0, NULL) : NULL);
+    JSObjectRef ab = NULL;
+    if (jsc && bs && bs->data) {
+        ab = JSObjectMakeArrayBufferWithBytesNoCopy(jsc, bs->data, bs->byte_length, NULL, NULL, NULL);
+    } else if (jsc) {
+        static uint8_t s_empty_ab[1];
+        ab = JSObjectMakeArrayBufferWithBytesNoCopy(jsc, s_empty_ab, 0, NULL, NULL, NULL);
+    }
     V8Obj *o = v8_alloc_obj(g_map_obj, V8K_AB);
     if (jsc) v8_obj_set_jsv(o, jsc, ab);
     o->aux = bs;
@@ -1801,6 +1810,7 @@ static void v8_Function_New(CPU64 *c, void *ud) {
     d->iso = g_cur_iso;
     d->fn_cb = fn_cb;
     d->fn_data = data_h ? R64(data_h) : (g_cur_iso ? g_cur_iso->root_undef : 0);
+    if (data_h) v8_pin_addr(d->fn_data);
     JSObjectRef jo = JSObjectMake(jsc, g_v8_fn_class, d);
     v8_set_function_proto(jsc, jo);
     d->js_obj = jo;

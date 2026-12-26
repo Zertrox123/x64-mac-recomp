@@ -717,6 +717,11 @@ static int fault_to_guest_exception(int sig, const siginfo_t *info, const uconte
     if ((sig != SIGSEGV && sig != SIGBUS) || !c || !info || !uc || !g_rt_is_win64) return 0;
     uint64_t fn_va = lifted_fn_at_host_pc((uint64_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss));
     if (!fn_va) return 0;
+    /* Probe guest stack before touching R64(c->rsp) with SIGSEGV/SIGBUS unblocked. */
+    uint8_t probe[8];
+    vm_size_t got = 0;
+    if (!c->rsp || vm_read_overwrite(mach_task_self(), (vm_address_t)c->rsp, sizeof(probe), (vm_address_t)probe, &got) != KERN_SUCCESS || got < 8)
+        return 0;
     /* A handler that takes the exception leaves by siglongjmp: the signal must not stay blocked. */
     sigset_t set;
     sigemptyset(&set);

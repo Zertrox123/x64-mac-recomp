@@ -1163,11 +1163,13 @@ static void w_InitializeAcl(CPU64 *c, void *ud) {
 }
 static void w_AllocateAndInitializeSid(CPU64 *c, void *ud) {
     (void)ud;
+    uint8_t nsub = (uint8_t)c->rdx;
+    if (nsub > 15) { c->rax = 0; return; }
     uint64_t out_va = win64_arg_i(c, 10);
     uint8_t *sid = (uint8_t *)calloc(1, 68);
     if (!sid) { c->rax = 0; return; }
     sid[0] = 1; /* Revision */
-    sid[1] = (uint8_t)c->rdx;
+    sid[1] = nsub;
     if (out_va) W64(out_va, (uint64_t)(uintptr_t)sid);
     c->rax = 1;
 }
@@ -1277,14 +1279,20 @@ static void w_WindowsCreateString(CPU64 *c, void *ud) {
     uint32_t len = (uint32_t)c->rdx;
     uint64_t out_va = c->r8;
     if (!out_va) { c->rax = 0x80070057ULL; return; }
-    uint16_t *buf = (uint16_t *)calloc((size_t)len + 2, sizeof(uint16_t));
-    if (buf && src && len) memcpy(buf, src, (size_t)len * sizeof(uint16_t));
-    W64(out_va, (uint64_t)(uintptr_t)buf);
+    if (len == 0) { W64(out_va, 0); c->rax = 0; return; }
+    uint8_t *hs = (uint8_t *)calloc(1, 24 + ((size_t)len + 1) * sizeof(uint16_t));
+    if (!hs) { W64(out_va, 0); c->rax = 0x8007000EULL; return; }
+    W32((uint64_t)(uintptr_t)(hs + 4), len);
+    uint64_t buf_va = (uint64_t)(uintptr_t)(hs + 24);
+    W64((uint64_t)(uintptr_t)(hs + 16), buf_va);
+    if (src) memcpy(hs + 24, src, (size_t)len * sizeof(uint16_t));
+    W64(out_va, (uint64_t)(uintptr_t)hs);
     c->rax = 0;
 }
 static void w_WindowsDeleteString(CPU64 *c, void *ud) {
     (void)ud;
-    free((void *)(uintptr_t)c->rcx);
+    uint64_t hs = c->rcx;
+    if (hs && !(R32(hs) & 1U)) free((void *)(uintptr_t)hs);
     c->rax = 0;
 }
 static void w_PowerDeterminePlatformRoleEx(CPU64 *c, void *ud) { (void)ud; c->rax = 2; /* PlatformRoleMobile */ }
@@ -1374,9 +1382,13 @@ static void w_PathAppendA(CPU64 *c, void *ud) {
     (void)ud;
     char *d = (char *)(uintptr_t)c->rcx; const char *m = (const char *)(uintptr_t)c->rdx;
     if (d && m) {
-        size_t l = strlen(d);
-        if (l > 0 && d[l - 1] != '\\' && d[l - 1] != '/' && m[0] != '\\' && m[0] != '/') strcat(d, "\\");
-        strcat(d, m);
+        size_t l = strnlen(d, 260);
+        if (l >= 260) { c->rax = 0; return; }
+        int need_sep = (l > 0 && d[l - 1] != '\\' && d[l - 1] != '/' && m[0] != '\\' && m[0] != '/');
+        size_t ml = strlen(m);
+        if (l + (size_t)need_sep + ml >= 260) { c->rax = 0; return; }
+        if (need_sep) d[l++] = '\\';
+        memcpy(d + l, m, ml + 1);
         c->rax = 1;
     } else c->rax = 0;
 }
@@ -2506,24 +2518,40 @@ static void w_IIDFromString(CPU64 *c, void *ud) {
 
 /* MSVC std::call_once (?_Execute_once@std@@...) + __ExceptionPtr* */
 static pthread_mutex_t g_std_once_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_std_once_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t g_std_once_active[64];
+static int g_std_once_n = 0;
 static void w_std_Execute_once(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t flag_va = c->rcx;
     uint64_t cb_va   = c->rdx;
     uint64_t pv      = c->r8;
     if (!flag_va) { c->rax = 0; return; }
-    if (__atomic_load_n((uint64_t *)(uintptr_t)flag_va, __ATOMIC_ACQUIRE) != 0) {
-        c->rax = 1;
-        return;
-    }
     pthread_mutex_lock(&g_std_once_mu);
-    if (__atomic_load_n((uint64_t *)(uintptr_t)flag_va, __ATOMIC_RELAXED) == 0) {
-        uint64_t ctx_out = 0;
-        if (cb_va) {
-            rt_invoke_win64(c, cb_va, flag_va, pv, (uint64_t)(uintptr_t)&ctx_out, 0, 0, 0);
+    for (;;) {
+        if (__atomic_load_n((uint64_t *)(uintptr_t)flag_va, __ATOMIC_ACQUIRE) != 0) {
+            pthread_mutex_unlock(&g_std_once_mu);
+            c->rax = 1;
+            return;
         }
-        __atomic_store_n((uint64_t *)(uintptr_t)flag_va, 1ULL, __ATOMIC_RELEASE);
+        int busy = 0;
+        for (int i = 0; i < g_std_once_n; i++) if (g_std_once_active[i] == flag_va) { busy = 1; break; }
+        if (!busy) break;
+        pthread_cond_wait(&g_std_once_cv, &g_std_once_mu);
     }
+    int slot = (g_std_once_n < 64) ? g_std_once_n++ : -1;
+    if (slot >= 0) g_std_once_active[slot] = flag_va;
+    pthread_mutex_unlock(&g_std_once_mu);
+    uint64_t ctx_out = 0;
+    if (cb_va) rt_invoke_win64(c, cb_va, flag_va, pv, (uint64_t)(uintptr_t)&ctx_out, 0, 0, 0);
+    pthread_mutex_lock(&g_std_once_mu);
+    __atomic_store_n((uint64_t *)(uintptr_t)flag_va, 1ULL, __ATOMIC_RELEASE);
+    if (slot >= 0) {
+        for (int i = 0; i < g_std_once_n; i++) {
+            if (g_std_once_active[i] == flag_va) { g_std_once_active[i] = g_std_once_active[--g_std_once_n]; break; }
+        }
+    }
+    pthread_cond_broadcast(&g_std_once_cv);
     pthread_mutex_unlock(&g_std_once_mu);
     c->rax = 1;
 }

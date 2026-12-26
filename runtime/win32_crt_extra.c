@@ -230,26 +230,33 @@ static void w_FlsAlloc(CPU64 *c, void *ud) {
 static void w_FlsGetValue(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t idx = (uint32_t)c->rcx;
-    c->rax = (idx < MAX_WIN_FLS && g_fls_used[idx])
+    pthread_mutex_lock(&g_fls_mu);
+    uint64_t v = (idx < MAX_WIN_FLS && g_fls_used[idx])
         ? (uint64_t)(uintptr_t)pthread_getspecific(g_fls_keys[idx]) : 0;
+    pthread_mutex_unlock(&g_fls_mu);
+    c->rax = v;
 }
 static void w_FlsSetValue(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t idx = (uint32_t)c->rcx;
+    pthread_mutex_lock(&g_fls_mu);
     if (idx < MAX_WIN_FLS && g_fls_used[idx]) {
         pthread_setspecific(g_fls_keys[idx], (void *)(uintptr_t)c->rdx);
         c->rax = 1;
     } else c->rax = 0;
+    pthread_mutex_unlock(&g_fls_mu);
 }
 static void w_FlsFree(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t idx = (uint32_t)c->rcx;
+    pthread_mutex_lock(&g_fls_mu);
     if (idx < MAX_WIN_FLS && g_fls_used[idx]) {
         pthread_key_delete(g_fls_keys[idx]);
         g_fls_used[idx] = 0;
         g_fls_callback[idx] = 0;
         c->rax = 1;
     } else c->rax = 0;
+    pthread_mutex_unlock(&g_fls_mu);
 }
 /* End of a guest thread: hand each FLS value to its callback, as Windows does. IL2CPP relies on it to
  * unregister the thread from the garbage collector before its stack goes away. */
@@ -481,42 +488,79 @@ static void w_SleepConditionVariableCS(CPU64 *c, void *ud) {
 }
 static void w_InitializeSListHead(CPU64 *c, void *ud)        { (void)ud; if (c->rcx) memset((void *)(uintptr_t)c->rcx, 0, 16); }
 
+static pthread_mutex_t g_init_once_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_init_once_cv = PTHREAD_COND_INITIALIZER;
 static void w_InitOnceBeginInitialize(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t *once = (uint64_t *)(uintptr_t)c->rcx;
     uint32_t flags = (uint32_t)c->rdx;
     uint64_t pending_va = c->r8;
     uint64_t ctx_va = c->r9;
-    uint64_t cur = __atomic_load_n(once, __ATOMIC_ACQUIRE);
-    if (cur & 2ULL) { /* already completed */
-        if (pending_va) W32(pending_va, 0);
-        if (ctx_va) W64(ctx_va, cur & ~3ULL);
-        c->rax = 1;
-        return;
+    pthread_mutex_lock(&g_init_once_mu);
+    for (;;) {
+        uint64_t cur = __atomic_load_n(once, __ATOMIC_ACQUIRE);
+        if (cur & 2ULL) { /* already completed */
+            pthread_mutex_unlock(&g_init_once_mu);
+            if (pending_va) W32(pending_va, 0);
+            if (ctx_va) W64(ctx_va, cur & ~3ULL);
+            c->rax = 1;
+            return;
+        }
+        if (flags & 1) { /* INIT_ONCE_CHECK_ONLY */
+            pthread_mutex_unlock(&g_init_once_mu);
+            if (pending_va) W32(pending_va, 0);
+            c->rax = 0;
+            return;
+        }
+        if (!(cur & 1ULL)) {
+            __atomic_store_n(once, 1ULL, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_init_once_mu);
+            if (pending_va) W32(pending_va, 1);
+            c->rax = 1;
+            return;
+        }
+        pthread_cond_wait(&g_init_once_cv, &g_init_once_mu);
     }
-    if (flags & 1) { /* INIT_ONCE_CHECK_ONLY */
-        if (pending_va) W32(pending_va, 0);
-        c->rax = 0;
-        return;
-    }
-    if (pending_va) W32(pending_va, 1);
-    c->rax = 1;
 }
 static void w_InitOnceComplete(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t *once = (uint64_t *)(uintptr_t)c->rcx;
+    uint32_t flags = (uint32_t)c->rdx;
     uint64_t ctx = c->r8;
-    __atomic_store_n(once, (ctx & ~3ULL) | 2ULL, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_init_once_mu);
+    if (flags & 4U /* INIT_ONCE_INIT_FAILED */) __atomic_store_n(once, 0ULL, __ATOMIC_RELEASE);
+    else __atomic_store_n(once, (ctx & ~3ULL) | 2ULL, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&g_init_once_cv);
+    pthread_mutex_unlock(&g_init_once_mu);
     c->rax = 1;
 }
 static void w_InitOnceExecuteOnce(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t *once = (uint64_t *)(uintptr_t)c->rcx;
-    if (!(__atomic_load_n(once, __ATOMIC_ACQUIRE) & 2ULL)) {
-        rt_invoke_win64(c, c->rdx, c->rcx, c->r8, c->r9, 0, 0, 0);
-        __atomic_store_n(once, 2ULL, __ATOMIC_RELEASE);
+    uint64_t cb = c->rdx, param = c->r8, ctx_va = c->r9;
+    pthread_mutex_lock(&g_init_once_mu);
+    for (;;) {
+        uint64_t cur = __atomic_load_n(once, __ATOMIC_ACQUIRE);
+        if (cur & 2ULL) {
+            pthread_mutex_unlock(&g_init_once_mu);
+            if (ctx_va) W64(ctx_va, cur & ~3ULL);
+            c->rax = 1;
+            return;
+        }
+        if (!(cur & 1ULL)) {
+            __atomic_store_n(once, 1ULL, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_init_once_mu);
+            uint64_t ok = rt_invoke_win64(c, cb, c->rcx, param, ctx_va, 0, 0, 0);
+            uint64_t out_ctx = ctx_va ? R64(ctx_va) : 0;
+            pthread_mutex_lock(&g_init_once_mu);
+            __atomic_store_n(once, ok ? ((out_ctx & ~3ULL) | 2ULL) : 0ULL, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&g_init_once_cv);
+            pthread_mutex_unlock(&g_init_once_mu);
+            c->rax = ok ? 1 : 0;
+            return;
+        }
+        pthread_cond_wait(&g_init_once_cv, &g_init_once_mu);
     }
-    c->rax = 1;
 }
 
 /* ---- Process / Environment / CommandLine / StartupInfo ---- */
@@ -934,21 +978,32 @@ static void w_MapViewOfFile(CPU64 *c, void *ud) {
     uint32_t fl_prot = g_win_maps[idx].prot;
     pthread_mutex_unlock(&g_win_map_mu);
     if (nbytes == 0) nbytes = (max_sz > off) ? (max_sz - (size_t)off) : 4096;
+    if (fd >= 0 && max_sz > 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && (uint64_t)st.st_size < max_sz && (fl_prot & 0xCCU))
+            (void)ftruncate(fd, (off_t)max_sz);
+    }
+    uint64_t pg = (uint64_t)getpagesize();
+    uint64_t off_a = off & ~(pg - 1ULL);
+    size_t delta = (size_t)(off - off_a);
+    size_t map_len = nbytes + delta;
     int mprot = PROT_READ;
     if ((access & 0x2U /* FILE_MAP_WRITE */) || (fl_prot & 0xCCU)) mprot |= PROT_WRITE;
-    int mflags = (fd >= 0) ? ((access & 0x1U /* COPY */) ? MAP_PRIVATE : MAP_PRIVATE) : (MAP_PRIVATE | MAP_ANON);
-    if (fd >= 0 && (access & 0x2U) && !(access & 0x1U)) mflags = MAP_SHARED;
-    void *p = mmap(NULL, nbytes, mprot, mflags, fd, (off_t)off);
+    int is_copy = (access & 0x1U /* FILE_MAP_COPY */) && !(access & 0x000F0000U /* ALL_ACCESS */);
+    int mflags = (fd >= 0) ? MAP_PRIVATE : (MAP_PRIVATE | MAP_ANON);
+    if (fd >= 0 && (access & 0x2U) && !is_copy) mflags = MAP_SHARED;
+    void *p = mmap(NULL, map_len, mprot, mflags, fd, (off_t)off_a);
     if (p == MAP_FAILED && (mprot & PROT_WRITE)) {
-        p = mmap(NULL, nbytes, PROT_READ, MAP_PRIVATE, fd, (off_t)off);
+        p = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, (off_t)off_a);
     }
     if (p == MAP_FAILED) { c->rax = 0; return; }
+    void *ret = (uint8_t *)p + delta;
     pthread_mutex_lock(&g_win_map_mu);
     for (int i = 0; i < MAX_WIN_VIEWS; i++) {
-        if (!g_win_views[i].base) { g_win_views[i].base = p; g_win_views[i].len = nbytes; break; }
+        if (!g_win_views[i].base) { g_win_views[i].base = ret; g_win_views[i].len = map_len; break; }
     }
     pthread_mutex_unlock(&g_win_map_mu);
-    c->rax = (uint64_t)(uintptr_t)p;
+    c->rax = (uint64_t)(uintptr_t)ret;
 }
 
 static void w_UnmapViewOfFile(CPU64 *c, void *ud) {
@@ -1622,10 +1677,11 @@ static void w_CopyFileW(CPU64 *c, void *ud) {
         if (errno == EEXIST) win32_set_last_error(80U); else fs_fail(pb);
         close(in); c->rax = 0; return;
     }
-    char buf[8192]; ssize_t n;
-    while ((n = read(in, buf, sizeof(buf))) > 0) { if (write(out, buf, (size_t)n) != n) break; }
+    char buf[8192]; ssize_t n; int ok = 1;
+    while ((n = read(in, buf, sizeof(buf))) > 0) { if (write(out, buf, (size_t)n) != n) { ok = 0; break; } }
+    if (n < 0) ok = 0;
     close(in); close(out);
-    c->rax = 1;
+    c->rax = ok ? 1 : 0;
 }
 static void w_CreatePipe(CPU64 *c, void *ud) {
     (void)ud;
@@ -2069,7 +2125,8 @@ static void w_VariantCopy(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 static uint64_t bstr_alloc_bytes(const void *src, uint32_t byte_len) {
-    uint8_t *raw = (uint8_t *)calloc(1, 4 + byte_len + 2);
+    if (byte_len > UINT32_MAX - 6U) return 0;
+    uint8_t *raw = (uint8_t *)calloc(1, (size_t)byte_len + 6U);
     if (!raw) return 0;
     memcpy(raw, &byte_len, 4);
     if (src && byte_len) memcpy(raw + 4, src, byte_len);
@@ -2077,6 +2134,7 @@ static uint64_t bstr_alloc_bytes(const void *src, uint32_t byte_len) {
 }
 static void w_SysAllocStringLen(CPU64 *c, void *ud) {
     (void)ud;
+    if ((uint32_t)c->rdx > (UINT32_MAX - 6U) / 2U) { c->rax = 0; return; }
     c->rax = bstr_alloc_bytes((const void *)(uintptr_t)c->rcx, (uint32_t)c->rdx * 2u);
 }
 static void w_SysAllocStringByteLen(CPU64 *c, void *ud) {
@@ -2108,10 +2166,12 @@ static void w_SysReAllocStringLen(CPU64 *c, void *ud) {
     (void)ud;
     if (!c->rcx) { c->rax = 0; return; }
     uint64_t old = R64(c->rcx);
+    if ((uint32_t)c->r8 > (UINT32_MAX - 6U) / 2U) { c->rax = 0; return; }
     uint64_t nb = bstr_alloc_bytes((const void *)(uintptr_t)c->rdx, (uint32_t)c->r8 * 2u);
+    if (!nb) { c->rax = 0; return; }
     if (old) free((uint8_t *)(uintptr_t)old - 4);
     W64(c->rcx, nb);
-    c->rax = nb ? 1 : 0;
+    c->rax = 1;
 }
 static void w_SysReAllocString(CPU64 *c, void *ud) {
     (void)ud;
@@ -2268,10 +2328,10 @@ static void w_fstat64(CPU64 *c, void *ud) {
 }
 static void w_gmtime64(CPU64 *c, void *ud) {
     (void)ud;
-    static int32_t win_tm[9];
+    static _Thread_local int32_t win_tm[9];
     time_t t = c->rcx ? (time_t)R64(c->rcx) : time(NULL);
     struct tm tm;
-    gmtime_r(&t, &tm);
+    if (!gmtime_r(&t, &tm)) { c->rax = 0; return; }
     win_tm[0] = tm.tm_sec; win_tm[1] = tm.tm_min; win_tm[2] = tm.tm_hour;
     win_tm[3] = tm.tm_mday; win_tm[4] = tm.tm_mon; win_tm[5] = tm.tm_year;
     win_tm[6] = tm.tm_wday; win_tm[7] = tm.tm_yday; win_tm[8] = tm.tm_isdst;
@@ -2472,10 +2532,11 @@ static void w_CopyFileA(CPU64 *c, void *ud) {
     int dfd = open(dp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (dfd < 0) { fs_fail(dp); close(sfd); c->rax = 0; return; }
     char buf[8192];
-    ssize_t n;
-    while ((n = read(sfd, buf, sizeof(buf))) > 0) (void)write(dfd, buf, (size_t)n);
+    ssize_t n; int ok = 1;
+    while ((n = read(sfd, buf, sizeof(buf))) > 0) { if (write(dfd, buf, (size_t)n) != n) { ok = 0; break; } }
+    if (n < 0) ok = 0;
     close(dfd); close(sfd);
-    c->rax = 1;
+    c->rax = ok ? 1 : 0;
 }
 static void w_MoveFileExA(CPU64 *c, void *ud) {
     (void)ud;
@@ -2951,6 +3012,12 @@ static void w_fprintf(CPU64 *c, void *ud) {
         if (*fmt == 'l') { fmt++; if (*fmt == 'l') fmt++; }
         else if (*fmt == 'z' || *fmt == 'h' || *fmt == 'I') fmt++;
         char conv = *fmt ? *fmt++ : 0;
+        if (!conv) break;
+        if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+            double dv = win64_arg_d(c, slot++);
+            pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "%g", dv);
+            continue;
+        }
         uint64_t v = win64_arg_i(c, slot++);
         if (conv == 's') {
             const char *s = (const char *)(uintptr_t)v;
@@ -2960,6 +3027,8 @@ static void w_fprintf(CPU64 *c, void *ud) {
             buf[pos++] = (char)v;
         } else if (conv == 'x' || conv == 'X' || conv == 'p') {
             pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, (conv == 'X') ? "%llX" : "%llx", (unsigned long long)v);
+        } else if (conv == 'o') {
+            pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "%llo", (unsigned long long)v);
         } else if (conv == 'u') {
             pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "%llu", (unsigned long long)v);
         } else {

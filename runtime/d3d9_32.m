@@ -2131,8 +2131,8 @@ static void d9d_SetVSConstF(CPU64 *c, void *ud) {
     uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
     stdcall_clean(c, 4);
     if (data && start < 256U) {
-        if (start + cnt > 256U) cnt = 256U - start;
-        memcpy(g_d3d9.vs_consts[start], RT_PTR(data), cnt * 16U);
+        if (cnt > 256U - start) cnt = 256U - start;
+        memcpy(g_d3d9.vs_consts[start], RT_PTR(data), (size_t)cnt * 16U);
     }
     c->rax = 0;
 }
@@ -2141,8 +2141,8 @@ static void d9d_GetVSConstF(CPU64 *c, void *ud) {
     uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
     stdcall_clean(c, 4);
     if (data && start < 256U) {
-        if (start + cnt > 256U) cnt = 256U - start;
-        memcpy(RT_PTR(data), g_d3d9.vs_consts[start], cnt * 16U);
+        if (cnt > 256U - start) cnt = 256U - start;
+        memcpy(RT_PTR(data), g_d3d9.vs_consts[start], (size_t)cnt * 16U);
     }
     c->rax = 0;
 }
@@ -2151,8 +2151,8 @@ static void d9d_SetPSConstF(CPU64 *c, void *ud) {
     uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
     stdcall_clean(c, 4);
     if (data && start < 256U) {
-        if (start + cnt > 256U) cnt = 256U - start;
-        memcpy(g_d3d9.ps_consts[start], RT_PTR(data), cnt * 16U);
+        if (cnt > 256U - start) cnt = 256U - start;
+        memcpy(g_d3d9.ps_consts[start], RT_PTR(data), (size_t)cnt * 16U);
     }
     c->rax = 0;
 }
@@ -2161,8 +2161,8 @@ static void d9d_GetPSConstF(CPU64 *c, void *ud) {
     uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
     stdcall_clean(c, 4);
     if (data && start < 256U) {
-        if (start + cnt > 256U) cnt = 256U - start;
-        memcpy(RT_PTR(data), g_d3d9.ps_consts[start], cnt * 16U);
+        if (cnt > 256U - start) cnt = 256U - start;
+        memcpy(RT_PTR(data), g_d3d9.ps_consts[start], (size_t)cnt * 16U);
     }
     c->rax = 0;
 }
@@ -2172,8 +2172,8 @@ static void d9d_SetVSConstI(CPU64 *c, void *ud) {
     uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
     stdcall_clean(c, 4);
     if (data && start < 16U) {
-        if (start + cnt > 16U) cnt = 16U - start;
-        memcpy(g_d3d9.vs_const_i[start], RT_PTR(data), cnt * 16U);
+        if (cnt > 16U - start) cnt = 16U - start;
+        memcpy(g_d3d9.vs_const_i[start], RT_PTR(data), (size_t)cnt * 16U);
     }
     c->rax = 0;
 }
@@ -2182,7 +2182,7 @@ static void d9d_SetVSConstB(CPU64 *c, void *ud) {
     uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
     stdcall_clean(c, 4);
     if (data && start < 16U) {
-        if (start + cnt > 16U) cnt = 16U - start;
+        if (cnt > 16U - start) cnt = 16U - start;
         for (uint32_t i = 0; i < cnt; i++) g_d3d9.vs_const_b[start + i] = R32(data + i * 4U) ? 1U : 0U;
     }
     c->rax = 0;
@@ -2192,8 +2192,8 @@ static void d9d_SetPSConstI(CPU64 *c, void *ud) {
     uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
     stdcall_clean(c, 4);
     if (data && start < 16U) {
-        if (start + cnt > 16U) cnt = 16U - start;
-        memcpy(g_d3d9.ps_const_i[start], RT_PTR(data), cnt * 16U);
+        if (cnt > 16U - start) cnt = 16U - start;
+        memcpy(g_d3d9.ps_const_i[start], RT_PTR(data), (size_t)cnt * 16U);
     }
     c->rax = 0;
 }
@@ -2202,7 +2202,7 @@ static void d9d_SetPSConstB(CPU64 *c, void *ud) {
     uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
     stdcall_clean(c, 4);
     if (data && start < 16U) {
-        if (start + cnt > 16U) cnt = 16U - start;
+        if (cnt > 16U - start) cnt = 16U - start;
         for (uint32_t i = 0; i < cnt; i++) g_d3d9.ps_const_b[start + i] = R32(data + i * 4U) ? 1U : 0U;
     }
     c->rax = 0;

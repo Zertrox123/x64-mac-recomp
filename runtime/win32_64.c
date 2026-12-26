@@ -45,15 +45,21 @@ static int win64_vsnprintf(char *out, size_t cap, const char *fmt, const CPU64 *
         char spec[64];
         size_t sl = 0;
         spec[sl++] = '%';
-        while (*p && strchr("-+ #0", *p) && sl < 50) spec[sl++] = *p++;
-        while (*p >= '0' && *p <= '9' && sl < 50) spec[sl++] = *p++;
+        while (*p && strchr("-+ #0", *p) && sl < 46) spec[sl++] = *p++;
+        int has_w_star = 0, has_p_star = 0;
+        int w_arg = 0, p_arg = 0;
+        if (*p == '*') { has_w_star = 1; spec[sl++] = *p++; w_arg = (int)win64_arg_i(c, slot++); }
+        else while (*p >= '0' && *p <= '9' && sl < 46) spec[sl++] = *p++;
         if (*p == '.') {
             spec[sl++] = *p++;
-            while (*p >= '0' && *p <= '9' && sl < 50) spec[sl++] = *p++;
+            if (*p == '*') { has_p_star = 1; spec[sl++] = *p++; p_arg = (int)win64_arg_i(c, slot++); }
+            else while (*p >= '0' && *p <= '9' && sl < 46) spec[sl++] = *p++;
         }
         int is_64 = 0;
         if (*p == 'I' && p[1] == '6' && p[2] == '4') {
             is_64 = 1; spec[sl++] = 'l'; spec[sl++] = 'l'; p += 3;
+        } else if (*p == 'I' && p[1] == '3' && p[2] == '2') {
+            p += 3;
         } else if (*p == 'l') {
             spec[sl++] = *p++;
             if (*p == 'l') { is_64 = 1; spec[sl++] = *p++; }
@@ -69,25 +75,37 @@ static int win64_vsnprintf(char *out, size_t cap, const char *fmt, const CPU64 *
 
         char tmp[1024];
         int n = 0;
-        if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+        #define W64_SN(arg) \
+            (has_w_star && has_p_star ? snprintf(tmp, sizeof(tmp), spec, w_arg, p_arg, (arg)) : \
+             has_w_star               ? snprintf(tmp, sizeof(tmp), spec, w_arg, (arg)) : \
+             has_p_star               ? snprintf(tmp, sizeof(tmp), spec, p_arg, (arg)) : \
+                                        snprintf(tmp, sizeof(tmp), spec, (arg)))
+        if (conv == 'n') {
+            uint64_t np = win64_arg_i(c, slot++);
+            if (np) { if (is_64) W64(np, pos); else W32(np, (uint32_t)pos); }
+            continue;
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
             double d = win64_arg_d(c, slot++);
-            n = snprintf(tmp, sizeof(tmp), spec, d);
+            n = W64_SN(d);
         } else if (conv == 's') {
             const char *s = (const char *)(uintptr_t)win64_arg_i(c, slot++);
-            n = snprintf(tmp, sizeof(tmp), spec, s ? s : "(null)");
+            n = W64_SN(s ? s : "(null)");
         } else if (conv == 'p') {
             void *ptr = (void *)(uintptr_t)win64_arg_i(c, slot++);
-            n = snprintf(tmp, sizeof(tmp), spec, ptr);
+            n = W64_SN(ptr);
         } else {
             uint64_t v = win64_arg_i(c, slot++);
-            if (is_64) n = snprintf(tmp, sizeof(tmp), spec, (long long)v);
-            else       n = snprintf(tmp, sizeof(tmp), spec, (int)v);
+            if (is_64) n = W64_SN((long long)v);
+            else       n = W64_SN((int)v);
         }
+        #undef W64_SN
         if (n > 0) {
-            for (int i = 0; i < n; i++) {
+            int avail = n < (int)sizeof(tmp) ? n : (int)sizeof(tmp) - 1;
+            for (int i = 0; i < avail; i++) {
                 if (pos + 1 < cap) out[pos] = tmp[i];
                 pos++;
             }
+            if (n > avail) pos += (size_t)(n - avail);
         }
     }
     if (cap > 0) out[(pos < cap) ? pos : (cap - 1)] = '\0';
@@ -260,7 +278,10 @@ static void w_HeapAlloc(CPU64 *c, void *ud) {
 }
 static void w_HeapReAlloc(CPU64 *c, void *ud) {
     (void)ud;
-    void *p = realloc((void *)(uintptr_t)c->r8, (size_t)c->r9);
+    uint32_t flags = (uint32_t)c->rdx;
+    size_t sz = (size_t)c->r9;
+    void *p = realloc((void *)(uintptr_t)c->r8, sz ? sz : 1);
+    if (p && (flags & 0x08) && !c->r8) memset(p, 0, sz ? sz : 1);
     c->rax = (uint64_t)(uintptr_t)p;
 }
 static void w_HeapFree(CPU64 *c, void *ud) {
@@ -1140,25 +1161,36 @@ static void w_TlsAlloc(CPU64 *c, void *ud) {
 static void w_TlsGetValue(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t idx = (uint32_t)c->rcx;
-    c->rax = (idx < MAX_WIN_TLS && g_win_tls_used[idx])
-        ? (uint64_t)(uintptr_t)pthread_getspecific(g_win_tls_keys[idx]) : 0;
+    pthread_mutex_lock(&g_win_tls_mu);
+    if (idx < MAX_WIN_TLS && g_win_tls_used[idx]) {
+        c->rax = (uint64_t)(uintptr_t)pthread_getspecific(g_win_tls_keys[idx]);
+        win32_set_last_error(0);
+    } else {
+        c->rax = 0;
+        win32_set_last_error(87U /* ERROR_INVALID_PARAMETER */);
+    }
+    pthread_mutex_unlock(&g_win_tls_mu);
 }
 static void w_TlsSetValue(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t idx = (uint32_t)c->rcx;
+    pthread_mutex_lock(&g_win_tls_mu);
     if (idx < MAX_WIN_TLS && g_win_tls_used[idx]) {
         pthread_setspecific(g_win_tls_keys[idx], (void *)(uintptr_t)c->rdx);
         c->rax = 1;
     } else c->rax = 0;
+    pthread_mutex_unlock(&g_win_tls_mu);
 }
 static void w_TlsFree(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t idx = (uint32_t)c->rcx;
+    pthread_mutex_lock(&g_win_tls_mu);
     if (idx < MAX_WIN_TLS && g_win_tls_used[idx]) {
         pthread_key_delete(g_win_tls_keys[idx]);
         g_win_tls_used[idx] = 0;
         c->rax = 1;
     } else c->rax = 0;
+    pthread_mutex_unlock(&g_win_tls_mu);
 }
 
 /* Console / File I/O */

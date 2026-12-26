@@ -131,7 +131,7 @@ static void sh_vkCreateInstance(CPU64 *c, void *ud) {
     VkInstanceCreateInfo local_ci = *ci;
     const char *exts[64];
     uint32_t ext_n = 0;
-    for (uint32_t i = 0; i < ci->enabledExtensionCount && ext_n < 60; i++) {
+    for (uint32_t i = 0; ci->ppEnabledExtensionNames && i < ci->enabledExtensionCount && ext_n < 60; i++) {
         const char *en = ci->ppEnabledExtensionNames[i];
         if (!en) continue;
         if (strcmp(en, "VK_KHR_win32_surface") == 0 ||
@@ -149,13 +149,27 @@ static void sh_vkCreateInstance(CPU64 *c, void *ud) {
     local_ci.ppEnabledExtensionNames = exts;
     local_ci.enabledLayerCount = 0;
     local_ci.ppEnabledLayerNames = NULL;
-    /* Strip guest debug messenger/report pNext nodes whose callbacks are guest x86_64 code. */
+    /* Strip guest debug messenger/report pNext nodes anywhere in chain (callbacks are guest x86_64 code). */
+    VkBaseOutStructure *pn_nodes[64];
+    int pn_cnt = 0;
+    const VkBaseInStructure *pn_head = NULL, *pn_tail = NULL;
     const VkBaseInStructure *pn = (const VkBaseInStructure *)ci->pNext;
-    while (pn && (pn->sType == 1000128004 /* VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT */ ||
-                  pn->sType == 1000011000 /* VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT */)) {
+    while (pn && pn_cnt < 64) {
+        if (pn->sType == 1000128004 /* VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT */ ||
+            pn->sType == 1000011000 /* VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT */) {
+            pn = pn->pNext;
+            continue;
+        }
+        VkBaseOutStructure *node = (VkBaseOutStructure *)(uintptr_t)pn;
+        pn_nodes[pn_cnt++] = node;
+        if (!pn_head) pn_head = pn;
+        pn_tail = pn;
         pn = pn->pNext;
     }
-    local_ci.pNext = pn;
+    (void)pn_tail;
+    for (int i = 0; i + 1 < pn_cnt; i++) pn_nodes[i]->pNext = pn_nodes[i + 1];
+    if (pn_cnt > 0) pn_nodes[pn_cnt - 1]->pNext = (VkBaseOutStructure *)(uintptr_t)pn;
+    local_ci.pNext = pn_head;
 
     /* shortcut: pass NULL for guest VkAllocationCallbacks because callback ptrs are guest x86_64 code; wrap via rt_invoke64 if a game requires custom allocators. */
     VkResult r = g_mvk_create_instance(&local_ci, NULL, out);
@@ -421,7 +435,7 @@ static int spv_dealias_samplers(const uint32_t *w, size_t nw, uint32_t spec1_val
         } else if (op == 71 && wc >= 4 && w[i + 1] < bound) { /* OpDecorate */
             if (w[i + 2] == 34) set_arr[w[i + 1]] = w[i + 3];
             else if (w[i + 2] == 33) { bind_arr[w[i + 1]] = w[i + 3]; has_bind[w[i + 1]] = 1; }
-        } else if (op == 59 && wc >= 4 && w[i + 3] == 0 && w[i + 2] < bound) { /* OpVariable UC */
+        } else if (op == 59 && wc >= 4 && w[i + 3] == 0 && w[i + 1] < bound && w[i + 2] < bound) { /* OpVariable UC */
             var_ty[w[i + 2]] = w[i + 1];
             if (uc_cnt < 64) uc_vars[uc_cnt++] = w[i + 2];
         } else if (op == 171 && wc >= 5 && w[i + 2] < bound) { /* OpINotEqual */
@@ -463,15 +477,15 @@ static int spv_dealias_samplers(const uint32_t *w, size_t nw, uint32_t spec1_val
     /* Pass 2: determine each pair's bit index in SpecId 1 from OpBranchConditional */
     for (size_t idx = 0; idx < ninst; idx++) {
         size_t i = inst_off[idx];
-        uint32_t op = w[i] & 0xFFFFU;
-        if (op != 250) continue; /* OpBranchConditional */
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFFU;
+        if (op != 250 || wc < 4) continue; /* OpBranchConditional */
         uint32_t cond = w[i + 1], t_lbl = w[i + 2], f_lbl = w[i + 3];
         if (t_lbl >= bound || f_lbl >= bound || !blk_end[t_lbl] || !blk_end[f_lbl]) continue;
         for (int p = 0; p < pair_cnt; p++) {
             int t_shd = 0, f_reg = 0, t_reg = 0, f_shd = 0;
             for (uint32_t k = blk_start[t_lbl]; k < blk_end[t_lbl]; k++) {
                 size_t ko = inst_off[k];
-                if ((w[ko] & 0xFFFFU) == 61) { /* OpLoad */
+                if ((w[ko] & 0xFFFFU) == 61 && (w[ko] >> 16) >= 4) { /* OpLoad */
                     if (w[ko + 3] == pairs[p].shd_var) t_shd = 1;
                     if (w[ko + 3] == pairs[p].reg_var) t_reg = 1;
                 }
@@ -502,14 +516,14 @@ static int spv_dealias_samplers(const uint32_t *w, size_t nw, uint32_t spec1_val
     /* Pass 3: mark dead branch blocks and dead variable declarations */
     for (size_t idx = 0; idx < ninst; idx++) {
         size_t i = inst_off[idx];
-        uint32_t op = w[i] & 0xFFFFU;
-        if (op == 5 && w[i + 1] < bound && is_dead_v[w[i + 1]]) { /* OpName */
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFFU;
+        if (op == 5 && wc >= 2 && w[i + 1] < bound && is_dead_v[w[i + 1]]) { /* OpName */
             del_inst[idx] = 1;
-        } else if (op == 71 && w[i + 1] < bound && is_dead_v[w[i + 1]]) { /* OpDecorate */
+        } else if (op == 71 && wc >= 2 && w[i + 1] < bound && is_dead_v[w[i + 1]]) { /* OpDecorate */
             del_inst[idx] = 1;
-        } else if (op == 59 && w[i + 2] < bound && is_dead_v[w[i + 2]]) { /* OpVariable */
+        } else if (op == 59 && wc >= 3 && w[i + 2] < bound && is_dead_v[w[i + 2]]) { /* OpVariable */
             del_inst[idx] = 1;
-        } else if (op == 250) { /* OpBranchConditional */
+        } else if (op == 250 && wc >= 4) { /* OpBranchConditional */
             uint32_t t_lbl = w[i + 2], f_lbl = w[i + 3];
             if (t_lbl >= bound || f_lbl >= bound || !blk_end[t_lbl] || !blk_end[f_lbl]) continue;
             int t_dead = 0, f_dead = 0;
@@ -597,7 +611,8 @@ static uint32_t read_spec_u32(const VkSpecializationInfo *si, uint32_t id) {
     for (uint32_t i = 0; i < si->mapEntryCount; i++) {
         if (si->pMapEntries[i].constantID == id &&
             si->pMapEntries[i].size >= 4 &&
-            si->pMapEntries[i].offset + 4 <= si->dataSize) {
+            si->dataSize >= 4 &&
+            (size_t)si->pMapEntries[i].offset <= si->dataSize - 4) {
             uint32_t v = 0;
             memcpy(&v, (const uint8_t *)si->pData + si->pMapEntries[i].offset, 4);
             return v;

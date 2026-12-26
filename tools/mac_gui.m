@@ -266,6 +266,7 @@ static void drawDotMatrixText(const char *text, NSRect bounds, NSColor *color) {
         NSArray *blockers = rep[@"blockers"] ?: @[];
         NSArray *warnings = rep[@"warnings"] ?: @[];
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self.selectedPath isEqualToString:path]) return;
             if ([status isEqualToString:@"blocked"] && blockers.count > 0) {
                 NSDictionary *b = blockers[0];
                 self.dropZone.statusLabel.stringValue = [NSString stringWithFormat:@"Blocked: %@", b[@"title"] ?: @"Unsupported"];
@@ -345,7 +346,10 @@ static void drawDotMatrixText(const char *text, NSRect bounds, NSColor *color) {
         NSData *data = [fh availableData];
         if (data.length > 0) {
             NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (!s) s = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
             if (s) [self appendLog:s];
+        } else {
+            fh.readabilityHandler = nil;
         }
     };
     __weak AppController *weakSelf = self;
@@ -381,6 +385,11 @@ static void drawDotMatrixText(const char *text, NSRect bounds, NSColor *color) {
     NSString *stem = [[self.selectedPath lastPathComponent] stringByDeletingPathExtension];
     if (stem.length == 0) stem = [self.selectedPath lastPathComponent];
     BOOL isVst = [self.selectedPath.lowercaseString hasSuffix:@".vst"];
+    if (!isVst && [self.selectedPath.lowercaseString hasSuffix:@".dll"]) {
+        NSData *raw = [NSData dataWithContentsOfFile:self.selectedPath options:NSDataReadingMappedIfSafe error:nil];
+        if (raw && [raw rangeOfData:[@"VSTPluginMain" dataUsingEncoding:NSASCIIStringEncoding] options:0 range:NSMakeRange(0, raw.length)].location != NSNotFound)
+            isVst = YES;
+    }
     NSString *downloads = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
     NSString *outPath = [downloads stringByAppendingPathComponent:
                          [stem stringByAppendingString:(isVst ? @".component" : @".dmg")]];

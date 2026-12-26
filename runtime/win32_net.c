@@ -43,13 +43,17 @@ static void win_to_bsd_sa(const uint8_t *wsa, int len, struct sockaddr_storage *
     ((struct sockaddr *)out)->sa_len = (uint8_t)len;
     ((struct sockaddr *)out)->sa_family = (sa_family_t)(fam == 23 ? AF_INET6 : fam);
 }
-static void bsd_to_win_sa(const struct sockaddr_storage *in, socklen_t len, uint8_t *wsa) {
-    if (!wsa || !len) return;
+static void bsd_to_win_sa(const struct sockaddr_storage *in, socklen_t len, socklen_t max_len, uint8_t *wsa) {
+    if (!wsa || !len || !max_len) return;
+    if (len > max_len) len = max_len;
+    if (len > (socklen_t)sizeof(*in)) len = (socklen_t)sizeof(*in);
     memcpy(wsa, in, (size_t)len);
-    sa_family_t fam = ((const struct sockaddr *)in)->sa_family;
-    uint16_t wfam = (fam == AF_INET6) ? 23 : (uint16_t)fam;
-    wsa[0] = (uint8_t)(wfam & 0xFF);
-    wsa[1] = (uint8_t)(wfam >> 8);
+    if (len >= 2) {
+        sa_family_t fam = ((const struct sockaddr *)in)->sa_family;
+        uint16_t wfam = (fam == AF_INET6) ? 23 : (uint16_t)fam;
+        wsa[0] = (uint8_t)(wfam & 0xFF);
+        wsa[1] = (uint8_t)(wfam >> 8);
+    }
 }
 static int posix_to_wsa_err(int e) {
     if (e == EAGAIN || e == EWOULDBLOCK) return 10035;
@@ -157,12 +161,16 @@ static void w_wsa_listen(CPU64 *c, void *ud) {
 static void w_wsa_accept(CPU64 *c, void *ud) {
     (void)ud;
     struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
-    int fd = accept((int)c->rcx, c->rdx ? (struct sockaddr *)&ss : NULL, c->r8 ? &sl : NULL);
+    socklen_t cap = 0, sl = 0;
+    if (c->r8) {
+        int32_t raw = (int32_t)R32(c->r8);
+        if (raw > 0) { cap = (socklen_t)raw; sl = cap > (socklen_t)sizeof(ss) ? (socklen_t)sizeof(ss) : cap; }
+    }
+    int fd = accept((int)c->rcx, (c->rdx && sl) ? (struct sockaddr *)&ss : NULL, (c->rdx && sl) ? &sl : NULL);
     if (fd < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
     g_wsa_err = 0;
     sock_init_defaults(fd, AF_UNSPEC);
-    if (c->rdx) bsd_to_win_sa(&ss, sl, (uint8_t *)(uintptr_t)c->rdx);
+    if (c->rdx && cap) bsd_to_win_sa(&ss, sl, cap, (uint8_t *)(uintptr_t)c->rdx);
     if (c->r8) W32(c->r8, (uint32_t)sl);
     c->rax = (uint64_t)fd;
 }
@@ -181,13 +189,17 @@ static void w_wsa_send(CPU64 *c, void *ud) {
 static void w_wsa_recvfrom(CPU64 *c, void *ud) {
     (void)ud;
     struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
     uint64_t from_p = win64_arg_i(c, 4), fromlen_p = win64_arg_i(c, 5);
+    socklen_t cap = 0, sl = 0;
+    if (fromlen_p) {
+        int32_t raw = (int32_t)R32(fromlen_p);
+        if (raw > 0) { cap = (socklen_t)raw; sl = cap > (socklen_t)sizeof(ss) ? (socklen_t)sizeof(ss) : cap; }
+    }
     ssize_t n = recvfrom((int)c->rcx, (void *)(uintptr_t)c->rdx, (size_t)(int)c->r8, win_msg_flags((int)c->r9),
-                         from_p ? (struct sockaddr *)&ss : NULL, fromlen_p ? &sl : NULL);
+                         (from_p && sl) ? (struct sockaddr *)&ss : NULL, (from_p && sl) ? &sl : NULL);
     if (n < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
     g_wsa_err = 0;
-    if (from_p) bsd_to_win_sa(&ss, sl, (uint8_t *)(uintptr_t)from_p);
+    if (from_p && cap) bsd_to_win_sa(&ss, sl, cap, (uint8_t *)(uintptr_t)from_p);
     if (fromlen_p) W32(fromlen_p, (uint32_t)sl);
     c->rax = (uint64_t)(int64_t)n;
 }
@@ -434,10 +446,14 @@ static void w_wsa_send_disconnect(CPU64 *c, void *ud) {
 static void w_wsa_getpeername(CPU64 *c, void *ud) {
     (void)ud;
     struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
+    socklen_t cap = 0, sl = 0;
+    if (c->r8) {
+        int32_t raw = (int32_t)R32(c->r8);
+        if (raw > 0) { cap = (socklen_t)raw; sl = cap > (socklen_t)sizeof(ss) ? (socklen_t)sizeof(ss) : cap; }
+    }
     int r = getpeername((int)c->rcx, (struct sockaddr *)&ss, &sl);
     if (r == 0) {
-        if (c->rdx) bsd_to_win_sa(&ss, sl, (uint8_t *)(uintptr_t)c->rdx);
+        if (c->rdx && cap) bsd_to_win_sa(&ss, sl, cap, (uint8_t *)(uintptr_t)c->rdx);
         if (c->r8) W32(c->r8, (uint32_t)sl);
     } else g_wsa_err = posix_to_wsa_err(errno);
     c->rax = (uint64_t)(int64_t)r;
@@ -448,7 +464,9 @@ static void w_wsa_getsockopt(CPU64 *c, void *ud) {
     uint8_t *val = (uint8_t *)(uintptr_t)c->r9;
     uint64_t len_va = win64_arg_i(c, 4);
     if (!val || !len_va) { g_wsa_err = 10014; c->rax = (uint64_t)-1LL; return; }
-    uint32_t cap = R32(len_va);
+    int32_t raw_cap = (int32_t)R32(len_va);
+    if (raw_cap < 0) { g_wsa_err = 10014; c->rax = (uint64_t)-1LL; return; }
+    uint32_t cap = (uint32_t)raw_cap;
     if (!win_sockopt(&lvl, &opt)) {
         memset(val, 0, cap);
         c->rax = 0;
@@ -557,10 +575,14 @@ static void w_wsa_gethostbyname(CPU64 *c, void *ud) {
 static void w_wsa_getsockname(CPU64 *c, void *ud) {
     (void)ud;
     struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
+    socklen_t cap = 0, sl = 0;
+    if (c->r8) {
+        int32_t raw = (int32_t)R32(c->r8);
+        if (raw > 0) { cap = (socklen_t)raw; sl = cap > (socklen_t)sizeof(ss) ? (socklen_t)sizeof(ss) : cap; }
+    }
     int r = getsockname((int)c->rcx, (struct sockaddr *)&ss, &sl);
     if (r == 0) {
-        if (c->rdx) bsd_to_win_sa(&ss, sl, (uint8_t *)(uintptr_t)c->rdx);
+        if (c->rdx && cap) bsd_to_win_sa(&ss, sl, cap, (uint8_t *)(uintptr_t)c->rdx);
         if (c->r8) W32(c->r8, (uint32_t)sl);
     } else g_wsa_err = posix_to_wsa_err(errno);
     c->rax = (uint64_t)(int64_t)r;
@@ -687,18 +709,20 @@ static void w_wsa_string_to_addr_common(CPU64 *c, const char *str) {
     struct sockaddr_storage ss;
     memset(&ss, 0, sizeof(ss));
     if (af == AF_INET) {
+        if ((int32_t)R32(len_va) < (int32_t)sizeof(struct sockaddr_in)) { g_wsa_err = 10014; c->rax = (uint64_t)-1LL; return; }
         struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
         sin->sin_family = AF_INET;
         if (inet_pton(AF_INET, str, &sin->sin_addr) != 1) { g_wsa_err = 10022; c->rax = (uint64_t)-1LL; return; }
-        bsd_to_win_sa(&ss, sizeof(struct sockaddr_in), (uint8_t *)(uintptr_t)sa_va);
+        bsd_to_win_sa(&ss, sizeof(struct sockaddr_in), sizeof(struct sockaddr_in), (uint8_t *)(uintptr_t)sa_va);
         W32(len_va, sizeof(struct sockaddr_in));
         c->rax = 0; return;
     }
     if (af == AF_INET6) {
+        if ((int32_t)R32(len_va) < (int32_t)sizeof(struct sockaddr_in6)) { g_wsa_err = 10014; c->rax = (uint64_t)-1LL; return; }
         struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
         sin6->sin6_family = AF_INET6;
         if (inet_pton(AF_INET6, str, &sin6->sin6_addr) != 1) { g_wsa_err = 10022; c->rax = (uint64_t)-1LL; return; }
-        bsd_to_win_sa(&ss, sizeof(struct sockaddr_in6), (uint8_t *)(uintptr_t)sa_va);
+        bsd_to_win_sa(&ss, sizeof(struct sockaddr_in6), sizeof(struct sockaddr_in6), (uint8_t *)(uintptr_t)sa_va);
         W32(len_va, sizeof(struct sockaddr_in6));
         c->rax = 0; return;
     }
@@ -904,11 +928,19 @@ static ssize_t sock_io_once(SockIo *io, int *out_flags) {
         if (io->peerlen) { mh.msg_name = &io->peer; mh.msg_namelen = io->peerlen; }
         return sendmsg(io->fd, &mh, io->flags);
     }
-    if (io->peer_va) { mh.msg_name = &from; mh.msg_namelen = sizeof(from); }
+    socklen_t cap = 0;
+    if (io->peer_va && io->peerlen_va) {
+        int32_t raw = (int32_t)R32(io->peerlen_va);
+        if (raw > 0) {
+            cap = (socklen_t)raw;
+            mh.msg_name = &from;
+            mh.msg_namelen = cap > (socklen_t)sizeof(from) ? (socklen_t)sizeof(from) : cap;
+        }
+    }
     ssize_t n = recvmsg(io->fd, &mh, io->flags);
     if (n < 0) return n;
-    if (io->peer_va && mh.msg_namelen) {
-        bsd_to_win_sa(&from, mh.msg_namelen, (uint8_t *)(uintptr_t)io->peer_va);
+    if (io->peer_va && cap && mh.msg_namelen) {
+        bsd_to_win_sa(&from, mh.msg_namelen, cap, (uint8_t *)(uintptr_t)io->peer_va);
         if (io->peerlen_va) W32(io->peerlen_va, (uint32_t)mh.msg_namelen);
     }
     if (out_flags) *out_flags = mh.msg_flags;
@@ -961,6 +993,7 @@ static void sock_io_run(CPU64 *c, SockIo *io, uint64_t count_va) {
                 }
                 free(job);
             }
+            sock_ov_complete(io->ov_va, 10055, -1);
             g_wsa_err = 10055;
             c->rax = (uint64_t)-1LL;
             return;
@@ -968,7 +1001,13 @@ static void sock_io_run(CPU64 *c, SockIo *io, uint64_t count_va) {
     }
     int mf = 0;
     ssize_t n = sock_io_once(io, &mf);
-    if (n < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
+    if (n < 0) {
+        int err = posix_to_wsa_err(errno);
+        if (io->ov_va) sock_ov_complete(io->ov_va, err, n);
+        g_wsa_err = err;
+        c->rax = (uint64_t)-1LL;
+        return;
+    }
     if (count_va) W32(count_va, (uint32_t)n);
     if (io->flags_va) W32(io->flags_va, 0);
     if (io->ov_va) sock_ov_complete(io->ov_va, 0, n);
@@ -1199,7 +1238,7 @@ static void w_GetAdaptersAddresses(CPU64 *c, void *ud) {
             struct sockaddr_storage ss;
             memset(&ss, 0, sizeof(ss));
             memcpy(&ss, u->ifa_addr, sl);
-            bsd_to_win_sa(&ss, sl, sa);
+            bsd_to_win_sa(&ss, sl, sl, sa);
             uint32_t bits = 0;
             if (u->ifa_netmask) {
                 const uint8_t *m = (af == AF_INET)

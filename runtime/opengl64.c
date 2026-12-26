@@ -278,7 +278,7 @@ static void w_wglGetProcAddress(CPU64 *c, void *ud) {
     void *sud = NULL;
     RTShimFn fn = rt_find_shim(name, &sud);
     if (fn) {
-        c->rax = rt_alloc_dynamic_thunk(name, fn, sud);
+        c->rax = rt_alloc_dynamic_thunk(strdup(name), fn, sud);
         return;
     }
     /* Strip ARB/EXT suffix fallback when core entry point exists on macOS GL 4.1 */
@@ -290,7 +290,7 @@ static void w_wglGetProcAddress(CPU64 *c, void *ud) {
             base[nlen - 3] = '\0';
             fn = find_gl_gen_shim(base);
             if (fn && gl64_resolve(base)) {
-                c->rax = rt_alloc_dynamic_thunk(name, fn, NULL);
+                c->rax = rt_alloc_dynamic_thunk(strdup(name), fn, NULL);
                 return;
             }
         }

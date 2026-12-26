@@ -358,28 +358,33 @@ static void w_CreateDIBSection(CPU64 *c, void *ud) {
     uint64_t bmi = c->rdx;
     uint64_t ppv = c->r9;
     int w = bmi ? (int32_t)R32(bmi + 4) : 16;
-    int raw_h = bmi ? (int32_t)R32(bmi + 8) : -16;
+    int64_t raw_h = bmi ? (int64_t)(int32_t)R32(bmi + 8) : -16;
     int top_down = (raw_h < 0);
-    int h = top_down ? -raw_h : raw_h;
+    int64_t h64 = top_down ? -raw_h : raw_h;
     if (w <= 0) w = 16;
-    if (h == 0) h = 16;
+    if (h64 == 0) h64 = 16;
+    if (w > 16384 || h64 > 16384) { c->rax = 0; return; }
+    int h = (int)h64;
     int bpp = bmi ? (int)R16(bmi + 14) : 32;
     if (bpp < 8) bpp = 32;
     size_t stride = (((size_t)w * (size_t)bpp + 31) / 32) * 4;
+    if (stride > (SIZE_MAX - 64) / (size_t)h) { c->rax = 0; return; }
     void *bits = calloc(1, stride * (size_t)h + 64);
-    if (ppv) W64(ppv, (uint64_t)(uintptr_t)bits);
+    if (!bits) { c->rax = 0; return; }
     pthread_mutex_lock(&g_gdi_mu);
     for (int i = 0; i < GDI_MAX_BMPS; i++) {
         if (!g_gdi_bmps[i].bits) {
             g_gdi_bmps[i].w = w; g_gdi_bmps[i].h = h; g_gdi_bmps[i].bpp = bpp;
             g_gdi_bmps[i].top_down = top_down; g_gdi_bmps[i].stride = stride; g_gdi_bmps[i].bits = bits;
             pthread_mutex_unlock(&g_gdi_mu);
+            if (ppv) W64(ppv, (uint64_t)(uintptr_t)bits);
             c->rax = 0x50000ULL + (uint64_t)i;
             return;
         }
     }
     pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = 0x50FFFULL;
+    free(bits);
+    c->rax = 0;
 }
 #define GDI_MAX_RGNS 256
 typedef struct { int used; int32_t l, t, r, b; } GdiRgn;

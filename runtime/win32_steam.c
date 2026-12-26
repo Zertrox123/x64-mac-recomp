@@ -547,8 +547,8 @@ static void steam_live_trampoline(CPU64 *c, void *ud) {
         int win_sz = (int)(uint32_t)c->r9;
         int32_t cb_id = (int32_t)(uint32_t)win64_arg_i(c, 4);
         int mac_sz = steam_cb_mac_size(cb_id, win_sz);
-        if (mac_sz != win_sz && win_sz > 0 && win_sz <= 512) {
-            uint8_t tmp[512];
+        if (mac_sz != win_sz && win_sz > 0 && win_sz <= 1024) {
+            uint8_t tmp[1024];
             memset(tmp, 0, sizeof(tmp));
             uint64_t r = fn((uint64_t)(uintptr_t)px->real_obj, c->rdx, (uint64_t)(uintptr_t)tmp,
                             (uint64_t)(uint32_t)mac_sz, (uint64_t)(uint32_t)cb_id, win64_arg_i(c, 5), 0, 0);
@@ -763,7 +763,7 @@ static void steam_local_trampoline(CPU64 *c, void *ud) {
             pthread_mutex_lock(&g_steam_mu);
             steam_stats_load_locked();
             if (slot == 0) { /* RequestCurrentStats() -> fires UserStatsReceived_t callback */
-                struct { uint64_t game_id; int32_t eresult; uint64_t steam_id; } ev = {
+                struct __attribute__((packed)) { uint64_t game_id; int32_t eresult; uint64_t steam_id; } ev = {
                     (uint64_t)g_steam_appid, 1 /* k_EResultOK */, g_steam_id64
                 };
                 pthread_mutex_unlock(&g_steam_mu);
@@ -941,6 +941,12 @@ static void w_SteamAPI_InitFlat(CPU64 *c, void *ud) {
     int ok = steam_init_common(err, err ? 1024 : 0);
     c->rax = ok ? 0ULL /* k_ESteamAPIInitResult_OK */ : 1ULL;
 }
+static void w_SteamInternal_SteamAPI_Init(CPU64 *c, void *ud) {
+    (void)ud;
+    char *err = (char *)(uintptr_t)c->rdx;
+    int ok = steam_init_common(err, err ? 1024 : 0);
+    c->rax = ok ? 0ULL /* k_ESteamAPIInitResult_OK */ : 1ULL;
+}
 static void w_SteamAPI_Shutdown(CPU64 *c, void *ud) {
     (void)ud;
     if (g_steam_live) {
@@ -995,6 +1001,7 @@ static void w_SteamAPI_UnregisterCallback(CPU64 *c, void *ud) {
     for (int i = 0; i < STEAM_MAX_CBS; i++) {
         if (g_cb_proxies[i].used && g_cb_proxies[i].guest_cb == guest_cb && g_cb_proxies[i].api_call == 0) {
             found = &g_cb_proxies[i];
+            found->used = 0;
             break;
         }
     }
@@ -1005,7 +1012,6 @@ static void w_SteamAPI_UnregisterCallback(CPU64 *c, void *ud) {
         UnregFn fn = dl ? (UnregFn)dlsym(dl, "SteamAPI_UnregisterCallback") : NULL;
         if (fn) fn(found);
     }
-    if (found) found->used = 0;
 }
 
 static void w_SteamAPI_RegisterCallResult(CPU64 *c, void *ud) {
@@ -1042,6 +1048,7 @@ static void w_SteamAPI_UnregisterCallResult(CPU64 *c, void *ud) {
     for (int i = 0; i < STEAM_MAX_CBS; i++) {
         if (g_cb_proxies[i].used && g_cb_proxies[i].guest_cb == guest_cb && g_cb_proxies[i].api_call == hcall) {
             found = &g_cb_proxies[i];
+            found->used = 0;
             break;
         }
     }
@@ -1052,7 +1059,6 @@ static void w_SteamAPI_UnregisterCallResult(CPU64 *c, void *ud) {
         UnregFn fn = dl ? (UnregFn)dlsym(dl, "SteamAPI_UnregisterCallResult") : NULL;
         if (fn) fn(found, hcall);
     }
-    if (found) found->used = 0;
 }
 
 static void w_SteamAPI_RunCallbacks(CPU64 *c, void *ud) {
@@ -1418,7 +1424,7 @@ static const Win32ShimEntry k_win32_steam_shims[] = {
     {"SteamAPI_InitSafe", w_SteamAPI_InitSafe},
     {"SteamAPI_InitEx", w_SteamAPI_InitFlat},
     {"SteamAPI_InitFlat", w_SteamAPI_InitFlat},
-    {"SteamInternal_SteamAPI_Init", w_SteamAPI_InitFlat},
+    {"SteamInternal_SteamAPI_Init", w_SteamInternal_SteamAPI_Init},
     {"SteamAPI_Shutdown", w_SteamAPI_Shutdown},
     {"SteamAPI_RunCallbacks", w_SteamAPI_RunCallbacks},
     {"SteamAPI_GetHSteamUser", w_SteamAPI_GetHSteamUser},

@@ -209,10 +209,19 @@ def generate(abi_json: str, out_path: str) -> None:
             call_args = ["win64_arg_i(c, 0)", "(uint64_t)(uintptr_t)gd_arm64_prop_def_cb"]
         else:
             for i, p in enumerate(parms):
-                call_args.append(f"({c_param_type(p)})win64_arg_i(c, {i})")
+                if p["kind"] == "float":
+                    call_args.append(f"win64_arg_f(c, {i})")
+                elif p["kind"] == "double":
+                    call_args.append(f"win64_arg_d(c, {i})")
+                else:
+                    call_args.append(f"({c_param_type(p)})win64_arg_i(c, {i})")
         call_expr = f"fn({', '.join(call_args)})"
         if rt["kind"] == "void":
             out.append(f"    {call_expr};\n")
+        elif rt["kind"] == "float":
+            out.append(f"    c->xmm[0].f[0] = {call_expr};\n")
+        elif rt["kind"] == "double":
+            out.append(f"    c->xmm[0].df[0] = {call_expr};\n")
         elif rt["kind"] in ("ptr", "fnptr"):
             out.append(f"    c->rax = (uint64_t)(uintptr_t){call_expr};\n")
         else:

@@ -995,6 +995,7 @@ static void dev_CreateBuffer(CPU64 *c, void *ud) {
     uint32_t bind_flags = R32(desc_va + 8);
     if (byte_width == 0) byte_width = 16;
     uint32_t align_m = (bind_flags & 0x88U) ? 255U : 63U; /* SRV/UAV texture buffer views need >=256B alignment */
+    if (byte_width > UINT32_MAX - align_m) { c->rax = E_INVALIDARG_H; return; }
     uint32_t alloc_len = (byte_width + align_m) & ~align_m;
 
     id<MTLBuffer> mb = [dev->mtl_dev newBufferWithLength:alloc_len options:MTLResourceStorageModeShared];
@@ -1208,7 +1209,7 @@ static void dev_CreateRenderTargetView(CPU64 *c, void *ud) {
     D3D11Texture2DObj *tex = (D3D11Texture2DObj *)(uintptr_t)c->rdx;
     uint64_t desc_va = c->r8;
     uint64_t out_va = c->r9;
-    if (!tex || !out_va) { c->rax = E_INVALIDARG_H; return; }
+    if (!tex || tex->base.kind != COM_TEXTURE2D || !out_va) { c->rax = E_INVALIDARG_H; return; }
     uint32_t df = desc_va ? R32(desc_va + 0) : 0;
     D3D11RTVObj *rtv = (D3D11RTVObj *)calloc(1, sizeof(D3D11RTVObj));
     rtv->base.lpVtbl = g_vt_generic;
@@ -1234,7 +1235,7 @@ static void dev_CreateRenderTargetView(CPU64 *c, void *ud) {
         if (cur != MTLTextureType3D && (dim == 3 || dim == 5)) {
             uint32_t s0 = R32(desc_va + 12), sc = R32(desc_va + 16);
             if (s0 < total_slices) sl0 = s0;
-            if (sc != 0 && sc != 0xFFFFFFFFU && sl0 + sc <= total_slices) sl_cnt = sc;
+            if (sc != 0 && sc != 0xFFFFFFFFU && sc <= total_slices - sl0) sl_cnt = sc;
             else sl_cnt = (uint32_t)(total_slices - sl0);
         } else {
             sl_cnt = (uint32_t)total_slices;
@@ -1323,7 +1324,8 @@ static void ensure_shader_compiled(D3D11DeviceObj *dev, D3D11ShaderObj *sh) {
         return;
     }
     @autoreleasepool {
-        NSString *src = [NSString stringWithUTF8String:sh->info.msl_source];
+        NSString *src = sh->info.msl_source ? [NSString stringWithUTF8String:sh->info.msl_source] : nil;
+        if (!src) { shader_save_failed(sh, NULL); return; }
         NSError *err = nil;
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
 #pragma clang diagnostic push
@@ -1550,7 +1552,7 @@ static id<MTLTexture> srv_tex_view_ex(D3D11SRVObj *srv, uint8_t want_dim, int is
             uint32_t sc = srv->desc.subresources[3];
             if (srv->desc.dimension == 10) { s0 *= 6; sc = (sc == 0 || sc == 0xFFFFFFFFU) ? 0 : sc * 6; }
             if (s0 < total_slices) sl0 = s0;
-            if (sc != 0 && sc != 0xFFFFFFFFU && sl0 + sc <= total_slices) sl_cnt = sc;
+            if (sc != 0 && sc != 0xFFFFFFFFU && sc <= total_slices - sl0) sl_cnt = sc;
             else sl_cnt = total_slices - sl0;
         }
     }
@@ -2808,7 +2810,7 @@ static void ctx_CopyStructureCount(CPU64 *c, void *ud) {
     uint32_t dst_off = (uint32_t)c->r8;
     D3D11SRVObj *uav = (D3D11SRVObj *)(uintptr_t)c->r9;
     if (!ctx || !dst || dst->base.kind != COM_BUFFER || !dst->mtl_buf || !uav || uav->base.kind != COM_UAV) return;
-    if (dst_off + 4 > dst->byte_width) return;
+    if (dst->byte_width < 4 || dst_off > dst->byte_width - 4) return;
     d3d11_lock();
     id<MTLBuffer> cb = uav_ensure_ctr_buf(ctx->dev, uav);
     if (cb) {
@@ -2950,7 +2952,7 @@ static void ctx_DispatchIndirect(CPU64 *c, void *ud) {
     if (!ctx || !b || b->kind != COM_BUFFER) return;
     d3d11_lock();
     D3D11BufferObj *buf = (D3D11BufferObj *)b;
-    if (buf->mtl_buf && (off & 3) == 0 && off + 12 <= buf->byte_width) ctx_dispatch_common(ctx, 0, 0, 0, buf->mtl_buf, off);
+    if (buf->mtl_buf && (off & 3) == 0 && buf->byte_width >= 12 && off <= buf->byte_width - 12) ctx_dispatch_common(ctx, 0, 0, 0, buf->mtl_buf, off);
     d3d11_unlock();
 }
 
@@ -3548,12 +3550,20 @@ static void rec_capture_frame(D3D11Texture2DObj *bb) {
     uint32_t w = bb->width, h = bb->height;
     if (!g_rec_fp) {
         const char *pix = (bb->mtl_fmt == MTLPixelFormatBGRA8Unorm) ? "bgra" : "rgba";
-        char cmd[512];
-        snprintf(cmd, sizeof(cmd),
-                 "ffmpeg -y -loglevel error -f rawvideo -pix_fmt %s -s %ux%u -r 30 -i - "
-                 "-c:v libx264 -preset ultrafast -crf 20 -pix_fmt yuv420p "
-                 "-movflags +frag_keyframe+empty_moov+default_base_moof '%s'",
-                 pix, w, h, rec_path);
+        char cmd[1024];
+        char qpath[768];
+        size_t qi = 0;
+        for (const char *s = rec_path; *s && qi + 5 < sizeof(qpath); s++) {
+            if (*s == '\'') { memcpy(qpath + qi, "'\\''", 4); qi += 4; }
+            else qpath[qi++] = *s;
+        }
+        qpath[qi] = '\0';
+        int cn = snprintf(cmd, sizeof(cmd),
+                          "ffmpeg -y -loglevel error -f rawvideo -pix_fmt %s -s %ux%u -r 30 -i - "
+                          "-c:v libx264 -preset ultrafast -crf 20 -pix_fmt yuv420p "
+                          "-movflags +frag_keyframe+empty_moov+default_base_moof '%s'",
+                          pix, w, h, qpath);
+        if (cn < 0 || (size_t)cn >= sizeof(cmd)) return;
         g_rec_fp = popen(cmd, "w");
         g_rec_buf = (uint8_t *)malloc((size_t)w * h * 4);
         g_rec_w = w; g_rec_h = h;
@@ -3937,7 +3947,7 @@ static void factory_CreateSwapChain(CPU64 *c, void *ud) {
     }
     if (w == 0) w = 1280;
     if (h == 0) h = 720;
-    uint32_t buf_cnt = sc_desc_va ? R32(sc_desc_va + 44) : 2;
+    uint32_t buf_cnt = sc_desc_va ? R32(sc_desc_va + 40) : 2;
     if (d3d12_try_create_swapchain(c->rdx, hwnd, w, h, fmt, buf_cnt, pp_sc)) {
         c->rax = S_OK_HR;
         return;

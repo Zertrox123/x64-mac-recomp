@@ -480,8 +480,8 @@ def analyze_exe(exe_path: str) -> ExePlan:
         tp_root = os.path.join(game_root, "Engine", "Binaries", "ThirdParty")
         if os.path.isdir(tp_root):
             for dp, _, fns in os.walk(tp_root):
-                dp_low = dp.lower()
-                if "win32" in dp_low or "x86" in dp_low and "x86_64" not in dp_low:
+                dp_low = os.path.relpath(dp, tp_root).lower()
+                if "win32" in dp_low or ("x86" in dp_low and "x86_64" not in dp_low):
                     continue
                 if any(fn.lower().endswith(".dll") for fn in fns):
                     scan_dirs.append(dp)
@@ -993,7 +993,11 @@ def _pick_primary_binary(root_dir: str) -> str:
             if any(w in low for w in skip_words):
                 continue
             if low.endswith(".exe"):
-                score = 100 - depth * 15 + (20 if os.path.getsize(fp) > 256 * 1024 else 0)
+                try:
+                    sz = os.path.getsize(fp)
+                except OSError:
+                    continue
+                score = 100 - depth * 15 + (20 if sz > 256 * 1024 else 0)
                 cands.append((score, fp))
     if not cands:
         for dirpath, dirnames, filenames in os.walk(root_dir):
@@ -1038,7 +1042,7 @@ def resolve_dropped_input(raw_path: str, work_base: str) -> Tuple[str, str]:
 
     if os.path.isfile(p) and low.endswith(".zip"):
         slug = re.sub(r"[^a-zA-Z0-9]+", "_", os.path.splitext(os.path.basename(p))[0]).strip("_").lower() or "zip"
-        ext_dir = os.path.join(work_base, f"{slug}_extracted")
+        ext_dir = os.path.join(work_base, f"{slug}_zip_extracted")
         shutil.rmtree(ext_dir, ignore_errors=True)
         os.makedirs(ext_dir, exist_ok=True)
         print(f"recomp_exe: extracting ZIP archive -> {ext_dir}")
@@ -1047,7 +1051,7 @@ def resolve_dropped_input(raw_path: str, work_base: str) -> Tuple[str, str]:
 
     if os.path.isfile(p) and low.endswith(".dmg"):
         slug = re.sub(r"[^a-zA-Z0-9]+", "_", os.path.splitext(os.path.basename(p))[0]).strip("_").lower() or "dmg"
-        ext_dir = os.path.join(work_base, f"{slug}_extracted")
+        ext_dir = os.path.join(work_base, f"{slug}_dmg_extracted")
         shutil.rmtree(ext_dir, ignore_errors=True)
         os.makedirs(ext_dir, exist_ok=True)
         mnt = tempfile.mkdtemp(prefix="recomp_dmg_mnt_")
@@ -1060,6 +1064,8 @@ def resolve_dropped_input(raw_path: str, work_base: str) -> Tuple[str, str]:
                     continue
                 src = os.path.join(mnt, item)
                 dst = os.path.join(ext_dir, item)
+                if os.path.islink(src):
+                    continue
                 if os.path.isdir(src):
                     shutil.copytree(src, dst, symlinks=True)
                 elif os.path.isfile(src):
@@ -1073,7 +1079,7 @@ def resolve_dropped_input(raw_path: str, work_base: str) -> Tuple[str, str]:
         inst = _is_installer_exe(p)
         if inst in ("inno", "nsis"):
             slug = re.sub(r"[^a-zA-Z0-9]+", "_", os.path.splitext(os.path.basename(p))[0]).strip("_").lower() or "setup"
-            ext_dir = os.path.join(work_base, f"{slug}_extracted")
+            ext_dir = os.path.join(work_base, f"{slug}_inst_extracted")
             shutil.rmtree(ext_dir, ignore_errors=True)
             os.makedirs(ext_dir, exist_ok=True)
             if inst == "inno":
@@ -1164,6 +1170,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
     pe_paths = [plan.exe_path] + plan.guest_dlls
 
     if args.audit:
+        if prep32.detect_binary_kind(plan.exe_path) not in ("pe64", "pe32"):
+            print(f"recomp_exe audit: skipped (only PE32/PE64 supported, got {prep32.detect_binary_kind(plan.exe_path)})")
+            return 0
         rep = audit_pe64.audit_target(plan.exe_path, lift_audit=args.lift_audit)
         covered = rep["total_imports"] - rep["missing_imports"]
         print(

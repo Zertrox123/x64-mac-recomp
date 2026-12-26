@@ -66,14 +66,16 @@ static uint64_t br_read(BitReader *r, unsigned nbits) {
 
 static uint64_t br_vbr(BitReader *r, unsigned width) {
     if (width < 2) width = 2;
+    if (width > 64) width = 64;
     uint64_t out = 0;
     unsigned shift = 0;
     uint64_t mask = (1ULL << (width - 1)) - 1ULL;
     for (int iter = 0; iter < 12 && !br_eof(r); iter++) {
         uint64_t chunk = br_read(r, width);
-        out |= (chunk & mask) << shift;
+        if (shift < 64) out |= (chunk & mask) << shift;
         if (!(chunk & (1ULL << (width - 1)))) break;
-        shift += (width - 1);
+        if (shift >= 64 - (width - 1)) { shift = 64; }
+        else { shift += (width - 1); }
     }
     return out;
 }
@@ -322,8 +324,12 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
         if (is_fp && (bop == 5 || bop == 6))
             dxil_emit_assign(m, "float", dst, "fmod(%s, %s)", sa, sb);
-        else if (bop == 9)
-            dxil_emit_assign(m, "uint", dst, "uint(%s >> %s)", sa, sb);
+        else if (!is_fp && bop == 4) /* SDIV */
+            dxil_emit_assign(m, "uint", dst, "uint(as_type<int>(%s) / (as_type<int>(%s) ? as_type<int>(%s) : 1))", sa, sb, sb);
+        else if (!is_fp && bop == 6) /* SREM */
+            dxil_emit_assign(m, "uint", dst, "uint(as_type<int>(%s) %% (as_type<int>(%s) ? as_type<int>(%s) : 1))", sa, sb, sb);
+        else if (bop == 9) /* ASHR */
+            dxil_emit_assign(m, "uint", dst, "uint(as_type<int>(%s) >> %s)", sa, sb);
         else
             dxil_emit_assign(m, is_fp ? "float" : "uint", dst, "(%s %s %s)", sa, op_str, sb);
     } else if ((code == 28 || code == 9) /* CMP2 / CMP */ && nops >= 3 && m->nvals < DXIL_MAX_VALS) {
@@ -751,8 +757,14 @@ int dxil_to_msl(const uint8_t *dxil_chunk, size_t dxil_size, DxbcTranslated *out
                          "uint3 _gid [[threadgroup_position_in_grid]], "
                          "uint3 _gtid [[thread_position_in_threadgroup]], "
                          "uint _gidx [[thread_index_in_threadgroup]]");
-        if (mod->uav_mask & 1U) dsb_appendf(&sb, ", device uint *u0 [[buffer(0)]]");
-        if (mod->cb_mask & 1U)  dsb_appendf(&sb, ", constant float4 *cb0 [[buffer(16)]]");
+        if (mod->uav_mask & 1U) {
+            dsb_appendf(&sb, ", device uint *u0 [[buffer(0)]]");
+            out->uav_buf_reg[out->uav_buf_n] = 0; out->uav_buf_slot[out->uav_buf_n] = 0; out->uav_buf_n++;
+        }
+        if (mod->cb_mask & 1U) {
+            dsb_appendf(&sb, ", constant float4 *cb0 [[buffer(16)]]");
+            out->cb_buf_reg[out->cb_buf_n] = 0; out->cb_buf_slot[out->cb_buf_n] = 16; out->cb_buf_n++;
+        }
         dsb_appendf(&sb, ") {\n");
         if (mod->emitted_stmts > 0) dxil_emit_function_body(&sb, mod);
         dsb_appendf(&sb, "}\n");
@@ -778,7 +790,10 @@ int dxil_to_msl(const uint8_t *dxil_chunk, size_t dxil_size, DxbcTranslated *out
         }
         if (!has_pos) dsb_appendf(&sb, "    float4 _pos [[position]];\n");
         dsb_appendf(&sb, "};\nvertex VSOut vs_main(VSIn in [[stage_in]]");
-        if (mod->cb_mask & 1U) dsb_appendf(&sb, ", constant float4 *cb0 [[buffer(16)]]");
+        if (mod->cb_mask & 1U) {
+            dsb_appendf(&sb, ", constant float4 *cb0 [[buffer(16)]]");
+            out->cb_buf_reg[out->cb_buf_n] = 0; out->cb_buf_slot[out->cb_buf_n] = 16; out->cb_buf_n++;
+        }
         dsb_appendf(&sb, ") {\n");
         for (int i = 0; i < out->num_outputs; i++) {
             dsb_appendf(&sb, "    float4 o%u = float4(0.0);\n", out->outputs[i].reg & 31U);
@@ -812,7 +827,10 @@ int dxil_to_msl(const uint8_t *dxil_chunk, size_t dxil_size, DxbcTranslated *out
             }
         }
         dsb_appendf(&sb, "};\nfragment float4 fs_main(PSIn in [[stage_in]]");
-        if (mod->cb_mask & 1U) dsb_appendf(&sb, ", constant float4 *cb0 [[buffer(16)]]");
+        if (mod->cb_mask & 1U) {
+            dsb_appendf(&sb, ", constant float4 *cb0 [[buffer(16)]]");
+            out->cb_buf_reg[out->cb_buf_n] = 0; out->cb_buf_slot[out->cb_buf_n] = 16; out->cb_buf_n++;
+        }
         dsb_appendf(&sb, ") {\n    float4 o0 = float4(0.0);\n");
         if (mod->emitted_stmts > 0) {
             dxil_emit_function_body(&sb, mod);

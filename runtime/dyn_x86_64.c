@@ -597,8 +597,8 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         if (!tls_dyn_fetch_ok) return -1;
         uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, bits, has_rex);
         if (v == 0) {
-            c->zf = 1;
-            if (pfxF3) { c->cf = 1; dyn_write_reg(c, reg, (uint64_t)bits, bits, has_rex); }
+            if (pfxF3) { c->cf = 1; c->zf = 0; dyn_write_reg(c, reg, (uint64_t)bits, bits, has_rex); }
+            else c->zf = 1;
         } else {
             c->zf = 0;
             uint64_t r = (op2 == 0xBC) ? (uint64_t)__builtin_ctzll(v)
@@ -829,18 +829,32 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         }
         *p_pc = p + (uint64_t)mlen + 1ULL; return 1;
     }
-    if (op2 == 0x12 || op2 == 0x14 || op2 == 0x15 || op2 == 0x16) { /* MOVHLPS/MOVLPS/UNPCKL/UNPCKH/MOVLHPS */
+    if (op2 == 0x12 || op2 == 0x14 || op2 == 0x15 || op2 == 0x16) { /* MOVHLPS/MOVLPS/MOVDDUP/MOVSLDUP/UNPCKL/UNPCKH/MOVLHPS/MOVSHDUP */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
         if (!tls_dyn_fetch_ok) return -1;
-        Xmm128 a = c->xmm[reg], b = is_reg ? c->xmm[rm_reg] : R128(ea);
-        if (op2 == 0x12)      c->xmm[reg].q[0] = is_reg ? b.q[1] : R64(ea);
-        else if (op2 == 0x16) c->xmm[reg].q[1] = is_reg ? b.q[0] : R64(ea);
-        else if (op2 == 0x14) {
-            if (pfx66) { c->xmm[reg].q[0] = a.q[0]; c->xmm[reg].q[1] = b.q[0]; }
-            else { c->xmm[reg].d[0] = a.d[0]; c->xmm[reg].d[1] = b.d[0]; c->xmm[reg].d[2] = a.d[1]; c->xmm[reg].d[3] = b.d[1]; }
+        Xmm128 a = c->xmm[reg];
+        if (op2 == 0x12 && pfxF2) { /* MOVDDUP */
+            uint64_t q = is_reg ? c->xmm[rm_reg].q[0] : R64(ea);
+            c->xmm[reg].q[0] = q; c->xmm[reg].q[1] = q;
+        } else if (op2 == 0x12 && pfxF3) { /* MOVSLDUP */
+            Xmm128 b = is_reg ? c->xmm[rm_reg] : R128(ea);
+            c->xmm[reg].d[0] = b.d[0]; c->xmm[reg].d[1] = b.d[0]; c->xmm[reg].d[2] = b.d[2]; c->xmm[reg].d[3] = b.d[2];
+        } else if (op2 == 0x16 && pfxF3) { /* MOVSHDUP */
+            Xmm128 b = is_reg ? c->xmm[rm_reg] : R128(ea);
+            c->xmm[reg].d[0] = b.d[1]; c->xmm[reg].d[1] = b.d[1]; c->xmm[reg].d[2] = b.d[3]; c->xmm[reg].d[3] = b.d[3];
+        } else if (op2 == 0x12) {
+            c->xmm[reg].q[0] = is_reg ? c->xmm[rm_reg].q[1] : R64(ea);
+        } else if (op2 == 0x16) {
+            c->xmm[reg].q[1] = is_reg ? c->xmm[rm_reg].q[0] : R64(ea);
         } else {
-            if (pfx66) { c->xmm[reg].q[0] = a.q[1]; c->xmm[reg].q[1] = b.q[1]; }
-            else { c->xmm[reg].d[0] = a.d[2]; c->xmm[reg].d[1] = b.d[2]; c->xmm[reg].d[2] = a.d[3]; c->xmm[reg].d[3] = b.d[3]; }
+            Xmm128 b = is_reg ? c->xmm[rm_reg] : R128(ea);
+            if (op2 == 0x14) {
+                if (pfx66) { c->xmm[reg].q[0] = a.q[0]; c->xmm[reg].q[1] = b.q[0]; }
+                else { c->xmm[reg].d[0] = a.d[0]; c->xmm[reg].d[1] = b.d[0]; c->xmm[reg].d[2] = a.d[1]; c->xmm[reg].d[3] = b.d[1]; }
+            } else {
+                if (pfx66) { c->xmm[reg].q[0] = a.q[1]; c->xmm[reg].q[1] = b.q[1]; }
+                else { c->xmm[reg].d[0] = a.d[2]; c->xmm[reg].d[1] = b.d[2]; c->xmm[reg].d[2] = a.d[3]; c->xmm[reg].d[3] = b.d[3]; }
+            }
         }
         *p_pc = p + (uint64_t)mlen; return 1;
     }
@@ -970,7 +984,12 @@ unreadable:
             uint64_t next_pc = p + 4ULL;
             uint64_t dest = next_pc + (uint64_t)rel;
             push64(c, next_pc);
+            c->rip = next_pc;
             rt_call(c, dest);
+            if (c->rip != next_pc) {
+                if (rt_has_dispatch(c->rip)) { rt_tailcall(c, c->rip); return 1; }
+                pc = c->rip; continue;
+            }
             pc = next_pc; continue;
         }
         if (op >= 0x70 && op <= 0x7F) { /* Jcc rel8 */
@@ -1235,7 +1254,12 @@ unreadable:
                 }
                 if (sub == 2) {
                     push64(c, next_pc);
+                    c->rip = next_pc;
                     rt_call(c, v);
+                    if (c->rip != next_pc) {
+                        if (rt_has_dispatch(c->rip)) { rt_tailcall(c, c->rip); return 1; }
+                        pc = c->rip; continue;
+                    }
                     pc = next_pc; continue;
                 }
                 push64(c, v);

@@ -212,10 +212,12 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
         mod.has_reloc = True
     if reloc_rva and reloc_sz and delta != 0:
         pos = reloc_rva
-        end = reloc_rva + reloc_sz
+        end = min(reloc_rva + reloc_sz, len(mod.mem))
         while pos + 8 <= end:
+            if pos + 8 > len(mod.mem):
+                break
             page_rva, blk_sz = struct.unpack_from("<II", mod.mem, pos)
-            if blk_sz < 8:
+            if blk_sz < 8 or pos + blk_sz > end:
                 break
             count = (blk_sz - 8) // 2
             for i in range(count):
@@ -226,6 +228,8 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
                 if rtype == REL_BASED_ABSOLUTE:
                     continue
                 elif rtype == REL_BASED_DIR64:
+                    if rva + 8 > len(mod.mem):
+                        raise ValueError(f"{mod.name}: DIR64 reloc OOB at RVA 0x{rva:x}")
                     nv = (mod.r64(rva) + delta) & 0xFFFFFFFFFFFFFFFF
                     mod.w64(rva, nv)
                     if any(lo <= nv < hi for lo, hi in mod.exec_ranges):
@@ -234,6 +238,8 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
                     if raw_off is not None and raw_off + 8 <= len(mod.reloc_raw):
                         struct.pack_into("<Q", mod.reloc_raw, raw_off, nv)
                 elif rtype == REL_BASED_HIGHLOW:
+                    if rva + 4 > len(mod.mem):
+                        raise ValueError(f"{mod.name}: HIGHLOW reloc OOB at RVA 0x{rva:x}")
                     nv = (mod.r32(rva) + delta) & 0xFFFFFFFF
                     mod.w32(rva, nv)
                     raw_off = mod.rva_to_raw(rva)
@@ -295,11 +301,13 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
 
     # Parse TLS Directory (addresses already relocated via .reloc!)
     tls_rva, tls_sz = data_dirs[DIR_TLS]
-    if tls_rva and tls_sz >= 32:
+    if tls_rva and tls_sz >= 32 and tls_rva + 32 <= len(mod.mem):
         start_va, end_va, idx_va, cb_va = struct.unpack_from("<QQQQ", mod.mem, tls_rva)
+        zero_fill = struct.unpack_from("<I", mod.mem, tls_rva + 32)[0] if tls_sz >= 36 and tls_rva + 36 <= len(mod.mem) else 0
         if end_va > start_va:
             mod.tls_vaddr = start_va
             mod.tls_size = end_va - start_va
+        mod.tls_zero_fill = zero_fill
         mod.tls_index_va = idx_va
         if cb_va and base <= cb_va < base + mem_size:
             cb_rva = cb_va - base
@@ -348,7 +356,11 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
                         if not fdll.lower().endswith(".dll"):
                             fdll += ".dll"
                         if fsym.startswith("#"):
-                            return resolve_pe_import(fdll, None, int(fsym[1:]), depth + 1)
+                            try:
+                                ord_val = int(fsym[1:])
+                            except ValueError:
+                                return 0
+                            return resolve_pe_import(fdll, None, ord_val, depth + 1)
                         return resolve_pe_import(fdll, fsym, None, depth + 1)
             elif ordinal is not None and ordinal in target_mod.ordinal_exports:
                 return target_mod.ordinal_exports[ordinal]
@@ -399,10 +411,10 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
                 )
                 if name_rva == 0 and iat_rva == 0:
                     break
-                if attrs & 1:  # RVA-based (standard on x64)
+                if attrs & 1 and int_rva and iat_rva:  # RVA-based (standard on x64)
                     dll_name = read_cstr(mod.mem, name_rva)
                     idx = 0
-                    while True:
+                    while int_rva + idx * 8 + 8 <= len(mod.mem) and iat_rva + idx * 8 + 8 <= len(mod.mem):
                         thunk = mod.r64(int_rva + idx * 8)
                         if thunk == 0:
                             break
@@ -493,7 +505,7 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
                 "mod_id": tls_mod_id,
                 "vaddr": mod.tls_vaddr,
                 "filesz": mod.tls_size,
-                "memsz": mod.tls_size,
+                "memsz": mod.tls_size + getattr(mod, "tls_zero_fill", 0),
                 "align": 16,
                 "tpoff": tls_mod_id,
             },

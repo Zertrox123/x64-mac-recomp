@@ -224,13 +224,21 @@ void mac32_native_draw_text_argb(uint32_t *argb, int w, int h, int x, int y,
     }
 }
 
+static void cwnd_release_fb(void *info, const void *data, size_t size) {
+    (void)info; (void)size;
+    free((void *)data);
+}
 static void cwnd_sync_native_fb(CarbonWnd32 *w) {
     if (!w || !w->fb || !w->ns_win_handle || win32_ui32_is_headless()) return;
     @autoreleasepool {
         NSWindow *nsw = (NSWindow *)mac32_unwrap_obj(w->ns_win_handle);
         if (!nsw) return;
+        size_t fb_len = (size_t)w->w * (size_t)w->h * 4U;
+        void *fb_copy = malloc(fb_len);
+        if (!fb_copy) return;
+        memcpy(fb_copy, w->fb, fb_len);
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, w->fb, (size_t)w->w * (size_t)w->h * 4U, NULL);
+        CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, fb_copy, fb_len, cwnd_release_fb);
         CGImageRef img = CGImageCreate((size_t)w->w, (size_t)w->h, 8, 32, (size_t)w->w * 4U, cs,
                                        kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
                                        prov, NULL, false, kCGRenderingIntentDefault);
@@ -389,6 +397,9 @@ static void m32_CFNumberCreate(CPU64 *c, void *ud) {
                         : @((int32_t)R32(vptr));
         if (type == 5 || type == 12) { float f; memcpy(&f, RT_PTR(vptr), 4); num = @(f); }
         else if (type == 6 || type == 13) { double d; memcpy(&d, RT_PTR(vptr), 8); num = @(d); }
+        else if (type == 1 || type == 7) { int8_t v = (int8_t)R8(vptr); num = @(v); }
+        else if (type == 2 || type == 8) { int16_t v = (int16_t)R16(vptr); num = @(v); }
+        else if (type == 4 || type == 11) { int64_t v = (int64_t)R64(vptr); num = @(v); }
         c->rax = mac32_wrap_obj(num);
     }
 }
@@ -400,6 +411,9 @@ static void m32_CFNumberGetValue(CPU64 *c, void *ud) {
     NSNumber *n = (NSNumber *)o;
     if (type == 5 || type == 12) { float f = [n floatValue]; memcpy(RT_PTR(dst), &f, 4); }
     else if (type == 6 || type == 13) { double d = [n doubleValue]; memcpy(RT_PTR(dst), &d, 8); }
+    else if (type == 1 || type == 7) W8(dst, (uint8_t)[n charValue]);
+    else if (type == 2 || type == 8) W16(dst, (uint16_t)[n shortValue]);
+    else if (type == 4 || type == 11) W64(dst, (uint64_t)[n longLongValue]);
     else W32(dst, (uint32_t)[n intValue]);
     c->rax = 1;
 }
@@ -1142,7 +1156,7 @@ static void mac32_msg_send_impl(CPU64 *c, int is_stret) {
                                 [inv getReturnValue:&pt];
                                 float out[2] = { (float)pt.x, (float)pt.y };
                                 memcpy(RT_PTR(stret_va), out, sizeof(out));
-                            } else if (sig.methodReturnLength > 0) {
+                            } else if (sig.methodReturnLength > 0 && sig.methodReturnLength <= 16) {
                                 void *rb = calloc(1, sig.methodReturnLength);
                                 if (rb) {
                                     [inv getReturnValue:rb];

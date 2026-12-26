@@ -161,8 +161,9 @@ static void w_godot_dotnet_init(CPU64 *c, void *ud) {
     uint64_t in_uc_va  = c->r8;
     int32_t  uc_size   = (int32_t)c->r9;
 
-    int n_uc = uc_size / 8;
+    int n_uc = (in_uc_va && uc_size > 0) ? (uc_size / 8) : 0;
     if (n_uc > GD_UC_COUNT) n_uc = GD_UC_COUNT;
+    memset(g_gd_ucb_guest, 0, sizeof(g_gd_ucb_guest));
     for (int i = 0; i < n_uc; i++) {
         g_gd_ucb_guest[i] = R64(in_uc_va + (uint64_t)i * 8ULL);
     }

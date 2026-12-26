@@ -463,12 +463,12 @@ static inline void f_pcmpstr_core(CPU64 *c, Xmm128 a, Xmm128 b, uint8_t imm, int
 
     int alen = 0, blen = 0;
     if (explicit_len) {
-        int32_t sa = (int32_t)(uint32_t)c->rax;
-        int32_t sd = (int32_t)(uint32_t)c->rdx;
+        int64_t sa = (int64_t)(int32_t)(uint32_t)c->rax;
+        int64_t sd = (int64_t)(int32_t)(uint32_t)c->rdx;
         if (sa < 0) sa = -sa;
         if (sd < 0) sd = -sd;
-        alen = sa > nlanes ? nlanes : sa;
-        blen = sd > nlanes ? nlanes : sd;
+        alen = sa > nlanes ? nlanes : (int)sa;
+        blen = sd > nlanes ? nlanes : (int)sd;
     } else {
         while (alen < nlanes && (is_word ? a.w[alen] : a.b[alen]) != 0) alen++;
         while (blen < nlanes && (is_word ? b.w[blen] : b.b[blen]) != 0) blen++;
@@ -764,6 +764,26 @@ static inline Xmm128 f_sha256msg2(Xmm128 a, Xmm128 b) {
     uint32_t s1_3 = _sha_ror32(r.d[1], 17) ^ _sha_ror32(r.d[1], 19) ^ (r.d[1] >> 10);
     r.d[3] = a.d[3] + s1_3;
     return r;
+}
+
+/* x86 FP->int conversion helpers returning the integer indefinite value on NaN/Inf/out-of-range. */
+static inline int32_t f_cvtt_i32(double v) {
+    if (!(v >= -2147483648.0 && v < 2147483648.0)) return (int32_t)0x80000000U;
+    return (int32_t)v;
+}
+static inline int32_t f_cvt_i32(double v) {
+    double r = rint(v);
+    if (!(r >= -2147483648.0 && r < 2147483648.0)) return (int32_t)0x80000000U;
+    return (int32_t)r;
+}
+static inline int64_t f_cvtt_i64(double v) {
+    if (!(v >= -9223372036854775808.0 && v < 9223372036854775808.0)) return (int64_t)0x8000000000000000ULL;
+    return (int64_t)v;
+}
+static inline int64_t f_cvt_i64(double v) {
+    double r = rint(v);
+    if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) return (int64_t)0x8000000000000000ULL;
+    return (int64_t)r;
 }
 
 #endif /* ELF64_RECOMP_CPU64_H */

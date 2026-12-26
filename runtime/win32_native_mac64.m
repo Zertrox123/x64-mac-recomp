@@ -141,9 +141,16 @@ static uint64_t reg_alloc_handle_locked(const char *full_path) {
     return 0;
 }
 
+static NSString *safe_nsstr_u8(const char *s) {
+    if (!s) return @"";
+    NSString *ns = [NSString stringWithUTF8String:s];
+    if (ns) return ns;
+    ns = [[NSString alloc] initWithBytes:s length:strlen(s) encoding:NSWindowsCP1252StringEncoding];
+    return ns ? ns : @"";
+}
 static NSMutableDictionary *reg_get_key_dict_locked(const char *path, int create) {
     reg_ensure_loaded_locked();
-    NSString *k = [NSString stringWithUTF8String:path];
+    NSString *k = safe_nsstr_u8(path);
     id existing = [g_reg_store objectForKey:k];
     if ([existing isKindOfClass:[NSMutableDictionary class]]) return (NSMutableDictionary *)existing;
     if (!create) return nil;
@@ -235,15 +242,22 @@ static void reg_set_value(CPU64 *c, uint64_t hkey, const char *vname, uint32_t t
         NSMutableDictionary *kd = reg_get_key_dict_locked(full, 1);
         NSData *payload = nil;
         if ((type == REG_SZ_W || type == REG_EXPAND_SZ_W) && wide && data_va) {
+            size_t nunits = cb / 2U;
+            uint16_t wbuf[1024];
+            if (nunits >= 1024) nunits = 1023;
+            const uint16_t *src = (const uint16_t *)(uintptr_t)data_va;
+            size_t k = 0;
+            while (k < nunits && src[k]) { wbuf[k] = src[k]; k++; }
+            wbuf[k] = 0;
             char u8[2048];
-            win32_w16_to_u8((const uint16_t *)(uintptr_t)data_va, u8, sizeof(u8));
+            win32_w16_to_u8(wbuf, u8, sizeof(u8));
             payload = [NSData dataWithBytes:u8 length:strlen(u8) + 1];
         } else if (data_va && cb > 0) {
             payload = [NSData dataWithBytes:(const void *)(uintptr_t)data_va length:cb];
         } else {
             payload = [NSData data];
         }
-        [kd setObject:@{ @"type": @(type), @"data": payload } forKey:[NSString stringWithUTF8String:vn]];
+        [kd setObject:@{ @"type": @(type), @"data": payload } forKey:safe_nsstr_u8(vn)];
         reg_save_locked();
     }
     pthread_mutex_unlock(&g_reg_mu);
@@ -275,7 +289,7 @@ static void reg_query_value(CPU64 *c, uint64_t hkey, const char *sub, const char
     uint32_t err = ERROR_FILE_NOT_FOUND_W;
     @autoreleasepool {
         NSMutableDictionary *kd = reg_get_key_dict_locked(full, 0);
-        NSDictionary *entry = kd ? [kd objectForKey:[NSString stringWithUTF8String:vn]] : nil;
+        NSDictionary *entry = kd ? [kd objectForKey:safe_nsstr_u8(vn)] : nil;
         if ([entry isKindOfClass:[NSDictionary class]]) {
             uint32_t type = [[entry objectForKey:@"type"] unsignedIntValue];
             NSData *raw = [entry objectForKey:@"data"];
@@ -283,8 +297,12 @@ static void reg_query_value(CPU64 *c, uint64_t hkey, const char *sub, const char
             uint32_t cap = pcb ? R32(pcb) : 0U;
             if ((type == REG_SZ_W || type == REG_EXPAND_SZ_W) && wide) {
                 uint16_t wtmp[1024];
-                const char *u8 = (raw && raw.length) ? (const char *)raw.bytes : "";
-                size_t wn = win32_u8_to_w16(u8, wtmp, 1024);
+                char u8buf[2048];
+                size_t rlen = (raw && raw.length) ? raw.length : 0;
+                if (rlen >= sizeof(u8buf)) rlen = sizeof(u8buf) - 1;
+                if (rlen) memcpy(u8buf, raw.bytes, rlen);
+                u8buf[rlen] = '\0';
+                size_t wn = win32_u8_to_w16(u8buf, wtmp, 1024);
                 uint32_t need = (uint32_t)((wn + 1) * 2);
                 if (pcb) W32(pcb, need);
                 if (!pdata) {
@@ -348,7 +366,7 @@ static void reg_delete_value(CPU64 *c, uint64_t hkey, const char *vname) {
     uint32_t err = ERROR_FILE_NOT_FOUND_W;
     @autoreleasepool {
         NSMutableDictionary *kd = reg_get_key_dict_locked(full, 0);
-        NSString *k = [NSString stringWithUTF8String:vn];
+        NSString *k = safe_nsstr_u8(vn);
         if (kd && [kd objectForKey:k]) {
             [kd removeObjectForKey:k];
             reg_save_locked();
@@ -373,7 +391,7 @@ static void w_RegDeleteKeyW(CPU64 *c, void *ud) {
     if (reg_resolve_path_locked(c->rcx, sub, full, sizeof(full))) {
         @autoreleasepool {
             reg_ensure_loaded_locked();
-            NSString *k = [NSString stringWithUTF8String:full];
+            NSString *k = safe_nsstr_u8(full);
             if ([g_reg_store objectForKey:k]) {
                 [g_reg_store removeObjectForKey:k];
                 reg_save_locked();
@@ -480,18 +498,19 @@ static uint64_t menu64_alloc(void) {
 static void menu64_sync_nsmenu(uint64_t hm) {
     WinMenu64 *top = menu64_get(hm);
     if (!top || is_headless_mac64()) return;
+    if (![NSThread isMainThread]) return;
     @autoreleasepool {
         if (!NSApp) [NSApplication sharedApplication];
         NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
         for (int i = 0; i < top->count; i++) {
-            NSString *tt = [[NSString stringWithUTF8String:top->items[i].text[0] ? top->items[i].text : "Menu"]
+            NSString *tt = [safe_nsstr_u8(top->items[i].text[0] ? top->items[i].text : "Menu")
                             stringByReplacingOccurrencesOfString:@"&" withString:@""];
             NSMenuItem *holder = [[NSMenuItem alloc] initWithTitle:tt action:nil keyEquivalent:@""];
             NSMenu *sub = [[NSMenu alloc] initWithTitle:tt];
             WinMenu64 *sm = menu64_get(top->items[i].submenu);
             if (sm) {
                 for (int j = 0; j < sm->count; j++) {
-                    NSString *it = [[NSString stringWithUTF8String:sm->items[j].text]
+                    NSString *it = [safe_nsstr_u8(sm->items[j].text)
                                     stringByReplacingOccurrencesOfString:@"&" withString:@""];
                     NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:it action:nil keyEquivalent:@""];
                     mi.tag = (NSInteger)sm->items[j].id;

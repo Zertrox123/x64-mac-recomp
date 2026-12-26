@@ -247,12 +247,17 @@ int win32_vfmt_ex(char *dst, size_t cap, const char *fmt, uint64_t va_ptr, int i
         const char *len_start = fmt;
         int is_l = 0, is_ll = 0, is_h = 0;
         if (*fmt == 'l') { is_l = 1; fmt++; if (*fmt == 'l') { is_ll = 1; fmt++; } }
-        else if (*fmt == 'I') { fmt++; if (fmt[0] == '6' && fmt[1] == '4') { is_ll = 1; fmt += 2; } }
+        else if (*fmt == 'I') {
+            fmt++;
+            if (fmt[0] == '6' && fmt[1] == '4') { is_ll = 1; fmt += 2; }
+            else if (fmt[0] == '3' && fmt[1] == '2') { fmt += 2; }
+        }
         else if (*fmt == 'z' || *fmt == 't' || *fmt == 'j') { is_ll = 1; fmt++; }
         else if (*fmt == 'h') { is_h = 1; fmt++; if (*fmt == 'h') fmt++; }
         char conv = *fmt ? *fmt++ : 0;
-        int w_arg = star_w ? (int)R64(va_ptr + (slot++) * 8ULL) : 0;
-        int p_arg = star_p ? (int)R64(va_ptr + (slot++) * 8ULL) : 0;
+        if (!conv) break;
+        int w_arg = (star_w && va_ptr) ? (int)R64(va_ptr + (slot++) * 8ULL) : 0;
+        int p_arg = (star_p && va_ptr) ? (int)R64(va_ptr + (slot++) * 8ULL) : 0;
         uint64_t v = va_ptr ? R64(va_ptr + (slot++) * 8ULL) : 0;
         /* Preserve flags/width/precision from [start..len_start) for snprintf */
         char pfx[48], spec[64], tmp[2048];
@@ -291,6 +296,9 @@ int win32_vfmt_ex(char *dst, size_t cap, const char *fmt, uint64_t va_ptr, int i
             char uspec[64]; snprintf(uspec, sizeof(uspec), "%sll%c", pfx, conv);
             unsigned long long uv = (unsigned long long)(is_ll ? v : (uint32_t)v);
             n = VFMT_CALL(uspec, uv);
+        } else if (conv == 'n') {
+            if (v) { if (is_ll) W64(v, pos); else W32(v, (uint32_t)pos); }
+            continue;
         } else {
             char dspec[64]; snprintf(dspec, sizeof(dspec), "%slld", pfx);
             long long sv = (long long)(is_ll ? (int64_t)v : (int64_t)(int32_t)v);
@@ -298,10 +306,12 @@ int win32_vfmt_ex(char *dst, size_t cap, const char *fmt, uint64_t va_ptr, int i
         }
         #undef VFMT_CALL
         if (n > 0) {
-            for (int i = 0; i < n; i++) {
+            int avail = n < (int)sizeof(tmp) ? n : (int)sizeof(tmp) - 1;
+            for (int i = 0; i < avail; i++) {
                 if (dst && pos + 1 < cap) dst[pos] = tmp[i];
                 pos++;
             }
+            if (n > avail) pos += (size_t)(n - avail);
         }
     }
     if (dst && cap) dst[pos < cap ? pos : cap - 1] = '\0';
@@ -655,7 +665,7 @@ static void w_K32GetPerformanceInfo(CPU64 *c, void *ud) {
         W32(c->rcx, (uint32_t)c->rdx);
         W64(c->rcx + 32, 4ULL * 1024 * 1024); /* PhysicalTotal pages */
         W64(c->rcx + 40, 2ULL * 1024 * 1024); /* PhysicalAvailable pages */
-        W64(c->rcx + 72, 4096);               /* PageSize */
+        W64(c->rcx + 80, 4096);               /* PageSize */
     }
     c->rax = 1;
 }

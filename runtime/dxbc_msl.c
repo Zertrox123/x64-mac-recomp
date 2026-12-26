@@ -375,7 +375,8 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         size_t end = p + len, cur = p + 1;
         while ((tok & 0x80000000U) && cur < end) tok = toks[cur++];
         if (op == 104 && cur < end) {
-            if (toks[cur] > num_temps) num_temps = toks[cur];
+            uint32_t nt = toks[cur] > 4096U ? 4096U : toks[cur];
+            if (nt > num_temps) num_temps = nt;
         } else if (op == 105 && cur + 1 < end) { /* DCL_INDEXABLE_TEMP */
             uint32_t xi = toks[cur], xn = toks[cur + 1];
             if (xi < 16 && xn > 0) {
@@ -421,11 +422,13 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 if (op == 160 && nxt + 1 < end) {
                     uint32_t st = toks[nxt] ? toks[nxt] : 4;
                     uint32_t cnt = toks[nxt + 1] ? toks[nxt + 1] : 1;
+                    uint64_t bytes = (uint64_t)st * (uint64_t)cnt;
                     tgsm_stride[g.idx[0]] = st;
-                    tgsm_words[g.idx[0]] = (st * cnt + 3U) / 4U;
+                    tgsm_words[g.idx[0]] = bytes > 32768ULL ? 8192U : (uint32_t)((bytes + 3ULL) / 4ULL);
                 } else {
                     tgsm_stride[g.idx[0]] = 4;
-                    tgsm_words[g.idx[0]] = (toks[nxt] + 3U) / 4U;
+                    uint64_t bytes = (uint64_t)toks[nxt];
+                    tgsm_words[g.idx[0]] = bytes > 32768ULL ? 8192U : (uint32_t)((bytes + 3ULL) / 4ULL);
                 }
                 if (tgsm_words[g.idx[0]] == 0) tgsm_words[g.idx[0]] = 1;
                 if (tgsm_words[g.idx[0]] > 8192) tgsm_words[g.idx[0]] = 8192;

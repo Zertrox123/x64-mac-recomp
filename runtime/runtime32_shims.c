@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -177,9 +178,14 @@ static uint32_t heap32_alloc(size_t sz) {
     return base + 16U;
 }
 static uint32_t heap32_size(uint32_t ptr, int *known) {
-    if (ptr >= 0x20000010U && ptr < 0x6F000000U && R32(ptr - 16U) == HEAP32_MAGIC) {
-        if (known) *known = 1;
-        return R32(ptr - 12U);
+    if (ptr >= 0x20000010U && ptr < 0x6F000000U) {
+        uint8_t hdr[16];
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(RT_PTR(ptr - 16U)), 16, (vm_address_t)hdr, &got) == KERN_SUCCESS &&
+            got == 16 && R32(ptr - 16U) == HEAP32_MAGIC) {
+            if (known) *known = 1;
+            return R32(ptr - 12U);
+        }
     }
     if (known) *known = 0;
     return 0;
@@ -189,8 +195,10 @@ static uint32_t heap32_realloc(uint32_t oldp, size_t nsz) {
     if (oldp && np && nsz) {
         int known = 0;
         uint32_t osz = heap32_size(oldp, &known);
-        size_t copy = known ? ((osz < nsz) ? (size_t)osz : nsz) : nsz;
-        if (copy) memcpy(RT_PTR(np), RT_PTR(oldp), copy);
+        if (known && osz) {
+            size_t copy = (osz < nsz) ? (size_t)osz : nsz;
+            memcpy(RT_PTR(np), RT_PTR(oldp), copy);
+        }
     }
     return np;
 }
@@ -1366,6 +1374,7 @@ static void w32_lstrlenA(CPU64 *c, void *ud) {
 static void w32_GetDriveType(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 3U /* DRIVE_FIXED */; }
 static void w32_SetHandleCount(CPU64 *c, void *ud) { (void)ud; uint32_t n = x86_arg(c, 0); stdcall_clean(c, 1); c->rax = n; }
 static void w32_ret1_2(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 2); c->rax = 1; }
+static void w32_ret1_8(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 8); c->rax = 1; }
 static void w32_ret0_4(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 4); c->rax = 0; }
 static void w32_ret1_4(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 4); c->rax = 1; }
 static void w32_ret0_10(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 10); c->rax = 0; }
@@ -2273,18 +2282,16 @@ static void w32_TlsSetValue(CPU64 *c, void *ud) {
     c->rax = (idx < TLS32_MAX) ? 1 : 0;
 }
 static void w32_TlsFree(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 1; }
-static pthread_mutex_t *w32_cs_get(uint32_t cs_va) {
+static pthread_mutex_t *w32_cs_get_impl(uint32_t cs_va, int force_init) {
     if (!cs_va) return NULL;
-    uint32_t tag = R32(cs_va + 16U);
+    pthread_mutex_lock(&g_cs32_alloc_mu);
+    uint32_t tag = force_init ? 0U : R32(cs_va + 16U);
     if ((tag & 0xFFFF0000U) == CS32_TAG) {
         uint32_t idx = tag & 0xFFFFU;
-        if (idx < CS32_MAX) return &g_cs32_pool[idx];
-    }
-    pthread_mutex_lock(&g_cs32_alloc_mu);
-    tag = R32(cs_va + 16U);
-    if ((tag & 0xFFFF0000U) == CS32_TAG && (tag & 0xFFFFU) < CS32_MAX) {
-        pthread_mutex_unlock(&g_cs32_alloc_mu);
-        return &g_cs32_pool[tag & 0xFFFFU];
+        if (idx < CS32_MAX && g_cs32_inited[idx]) {
+            pthread_mutex_unlock(&g_cs32_alloc_mu);
+            return &g_cs32_pool[idx];
+        }
     }
     uint32_t idx;
     if (g_cs32_free_top > 0) {
@@ -2306,9 +2313,10 @@ static pthread_mutex_t *w32_cs_get(uint32_t cs_va) {
     pthread_mutex_unlock(&g_cs32_alloc_mu);
     return &g_cs32_pool[idx];
 }
-static void w32_InitCs(CPU64 *c, void *ud)  { (void)ud; uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1); (void)w32_cs_get(p); }
-static void w32_CsSpin(CPU64 *c, void *ud)  { (void)ud; uint32_t p = x86_arg(c, 0); stdcall_clean(c, 2); (void)w32_cs_get(p); c->rax = 1; }
-static void w32_CsEx(CPU64 *c, void *ud)    { (void)ud; uint32_t p = x86_arg(c, 0); stdcall_clean(c, 3); (void)w32_cs_get(p); c->rax = 1; }
+static pthread_mutex_t *w32_cs_get(uint32_t cs_va) { return w32_cs_get_impl(cs_va, 0); }
+static void w32_InitCs(CPU64 *c, void *ud)  { (void)ud; uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1); (void)w32_cs_get_impl(p, 1); }
+static void w32_CsSpin(CPU64 *c, void *ud)  { (void)ud; uint32_t p = x86_arg(c, 0); stdcall_clean(c, 2); (void)w32_cs_get_impl(p, 1); c->rax = 1; }
+static void w32_CsEx(CPU64 *c, void *ud)    { (void)ud; uint32_t p = x86_arg(c, 0); stdcall_clean(c, 3); (void)w32_cs_get_impl(p, 1); c->rax = 1; }
 static void w32_EnterCs(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
@@ -2325,9 +2333,12 @@ static void w32_LeaveCs(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
     if (!p) return;
+    pthread_mutex_lock(&g_cs32_alloc_mu);
     uint32_t tag = R32(p + 16U);
-    if ((tag & 0xFFFF0000U) == CS32_TAG && (tag & 0xFFFFU) < CS32_MAX)
-        pthread_mutex_unlock(&g_cs32_pool[tag & 0xFFFFU]);
+    pthread_mutex_t *m = ((tag & 0xFFFF0000U) == CS32_TAG && (tag & 0xFFFFU) < CS32_MAX && g_cs32_inited[tag & 0xFFFFU])
+        ? &g_cs32_pool[tag & 0xFFFFU] : NULL;
+    pthread_mutex_unlock(&g_cs32_alloc_mu);
+    if (m) pthread_mutex_unlock(m);
 }
 static void w32_DeleteCs(CPU64 *c, void *ud) {
     (void)ud;
@@ -2723,6 +2734,10 @@ static void w32_RaiseException(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t code = x86_arg(c, 0), flags = x86_arg(c, 1);
     uint32_t nargs = x86_arg(c, 2), args_va = x86_arg(c, 3);
+    uint32_t orig_ret = R32((uint32_t)c->rsp);
+    uint32_t post_esp = (uint32_t)c->rsp + 4U + 4U * 4U;
+    uint32_t orig_eflags = (uint32_t)((c->cf & 1) | 2 | ((c->pf & 1) << 2) | ((c->af & 1) << 4) |
+                                      ((c->zf & 1) << 6) | ((c->sf & 1) << 7) | ((c->df & 1) << 10) | ((c->of & 1) << 11));
     stdcall_clean(c, 4);
     if (code == 0x406D1388U) return; /* SetThreadName */
     if (nargs > 15U) nargs = 15U;
@@ -2731,7 +2746,7 @@ static void w32_RaiseException(CPU64 *c, void *ud) {
     uint32_t disp = rt_alloc32(16U);
     W32(er + 0U, code);
     W32(er + 4U, flags);
-    W32(er + 12U, R32((uint32_t)c->rsp));
+    W32(er + 12U, orig_ret);
     W32(er + 16U, nargs);
     for (uint32_t i = 0; i < nargs && args_va; i++) W32(er + 20U + i * 4U, R32(args_va + i * 4U));
     /* Populate i386 CONTEXT register fields (+0x9C..+0xC4). */
@@ -2743,8 +2758,9 @@ static void w32_RaiseException(CPU64 *c, void *ud) {
     W32(ctx + 0xACU, (uint32_t)c->rcx);
     W32(ctx + 0xB0U, (uint32_t)c->rax);
     W32(ctx + 0xB4U, (uint32_t)c->rbp);
-    W32(ctx + 0xB8U, R32((uint32_t)c->rsp));
-    W32(ctx + 0xC4U, (uint32_t)c->rsp + 4U);
+    W32(ctx + 0xB8U, orig_ret);
+    W32(ctx + 0xC0U, orig_eflags);
+    W32(ctx + 0xC4U, post_esp);
     /* Walk 32-bit FS:[0] EXCEPTION_REGISTRATION_RECORD chain: [0]=Next, [4]=Handler. */
     uint32_t node = c->fs_base ? R32((uint32_t)c->fs_base) : 0xFFFFFFFFU;
     for (int depth = 0; depth < 64 && node && node != 0xFFFFFFFFU; depth++) {
@@ -2754,10 +2770,19 @@ static void w32_RaiseException(CPU64 *c, void *ud) {
             uint32_t hargs[4] = { er, node, ctx, disp };
             uint32_t d = rt_invoke_x86(c, hdl, 4, hargs);
             if (d == 0U /* ExceptionContinueExecution */) {
-                c->rax = R32(ctx + 0xB0U);
-                c->rcx = R32(ctx + 0xACU);
-                c->rdx = R32(ctx + 0xA8U);
+                c->rdi = R32(ctx + 0x9CU);
+                c->rsi = R32(ctx + 0xA0U);
                 c->rbx = R32(ctx + 0xA4U);
+                c->rdx = R32(ctx + 0xA8U);
+                c->rcx = R32(ctx + 0xACU);
+                c->rax = R32(ctx + 0xB0U);
+                c->rbp = R32(ctx + 0xB4U);
+                uint32_t nf = R32(ctx + 0xC0U);
+                c->cf = nf & 1; c->pf = (nf >> 2) & 1; c->af = (nf >> 4) & 1;
+                c->zf = (nf >> 6) & 1; c->sf = (nf >> 7) & 1; c->df = (nf >> 10) & 1; c->of = (nf >> 11) & 1;
+                c->rsp = R32(ctx + 0xC4U);
+                c->rip = R32(ctx + 0xB8U);
+                c->skip_ret_pop = 1;
                 return;
             }
         }
@@ -3319,7 +3344,7 @@ void rt_register_x86_32(void) {
     REG("AVIFileCreateStreamA", w32_ret1_3); REG("AVIMakeCompressedStream", w32_ret1_4);
     REG("AVISaveOptions", w32_ret0_5); REG("AVIStreamRelease", w32_ret0_1);
     REG("AVIStreamStart", w32_ret0_1); REG("AVIStreamLength", w32_ret0_1);
-    REG("AVIStreamSetFormat", w32_ret1_4); REG("AVIStreamWrite", w32_ret1_4);
+    REG("AVIStreamSetFormat", w32_ret1_4); REG("AVIStreamWrite", w32_ret1_8);
     REG("AVIStreamGetFrameOpen", w32_ret0_2s); REG("AVIStreamGetFrame", w32_ret0_2s);
     REG("AVIStreamGetFrameClose", w32_ret0_1);
     REG("BinkOpen", w32_ret0_2s); REG("BinkClose", w32_ret0_1); REG("BinkDoFrame", w32_ret0_1);

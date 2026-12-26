@@ -2472,8 +2472,12 @@ static void dev12_CopyDescriptorsSimple(CPU64 *c, void *ud) {
     uint32_t n = (uint32_t)c->rdx;
     D12DescSlot *dst = (D12DescSlot *)(uintptr_t)c->r8;
     D12DescSlot *src = (D12DescSlot *)(uintptr_t)c->r9;
-    if (dst && src) {
-        for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+    if (dst && src && n) {
+        if (dst > src && dst < src + n) {
+            for (uint32_t i = n; i > 0; i--) dst[i - 1] = src[i - 1];
+        } else {
+            for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+        }
     }
 }
 
@@ -2488,6 +2492,7 @@ static D12ResourceObj *d12_create_res_internal(D12DeviceObj *dev, uint32_t heap_
     r->mip_levels = mips ? mips : 1;
     r->dxgi_fmt = fmt; r->flags = flags;
     if (dim == 1 /* BUFFER */) {
+        if (r->width > UINT64_MAX - 255ULL) { free(r); return NULL; }
         NSUInteger sz = (NSUInteger)((r->width + 255ULL) & ~255ULL);
         r->mtl_buf = [dev->mtl_dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
         if (r->mtl_buf) {

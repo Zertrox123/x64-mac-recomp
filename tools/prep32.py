@@ -378,7 +378,11 @@ def prepare_macho32_modules(paths: List[str], out_dir: str) -> dict:
 
     pos = 28
     for _ in range(ncmds):
+        if pos + 8 > len(raw):
+            break
         cmd, cmdsize = struct.unpack_from("<II", raw, pos)
+        if cmdsize < 8 or pos + cmdsize > len(raw):
+            break
         if cmd == LC_SEGMENT:
             segname_b, vmaddr, vmsize, fileoff, filesize, _mp, _ip, nsects, _fl = struct.unpack_from(
                 "<16sIIIIIIII", raw, pos + 8
@@ -443,7 +447,7 @@ def prepare_macho32_modules(paths: List[str], out_dir: str) -> dict:
             n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHI", raw, symoff + i * 12)
             name = read_cstr(raw, stroff + n_strx) if n_strx < strsize else ""
             syms.append((name, n_type, n_sect, n_value))
-            if (n_type & 0x0E) == 0x0E and n_value >= min_va and n_value < max_va:  # N_SECT
+            if (n_type & 0xE0) == 0 and (n_type & 0x0E) == 0x0E and n_value >= min_va and n_value < max_va:  # N_SECT
                 clean = name[1:] if name.startswith("_") else name
                 exports[clean] = n_value
                 if clean == "main":
