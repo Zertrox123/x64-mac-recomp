@@ -2120,6 +2120,8 @@ void w32_fiber_entry(Win32Fiber *f) {
     /* On Windows a fiber start routine that returns exits the thread. */
     fprintf(stderr, "[win32] fiber start routine 0x%llx returned; exiting thread\n",
             (unsigned long long)f->start);
+    /* shortcut: exiting from a running fiber leaks its host stack and CPU64 until exit (active stack cannot be unmapped). */
+    win32_notify_thread_exit();
     pthread_exit(NULL);
 }
 
@@ -2192,6 +2194,8 @@ static void delete_fiber(CPU64 *c, Win32Fiber *f) {
     if (f == current_fiber(c)) {
         /* Windows: deleting the running fiber exits the thread. */
         fprintf(stderr, "[win32] DeleteFiber on the running fiber; exiting thread\n");
+        /* shortcut: self-deleting the running fiber leaks its host stack and CPU64 until exit (active stack cannot be unmapped). */
+        win32_notify_thread_exit();
         pthread_exit(NULL);
     }
     f->magic = 0;
@@ -2235,7 +2239,9 @@ static void w_ConvertFiberToThread(CPU64 *c, void *ud) {
     Win32Fiber *f = current_fiber(c);
     if (!f) { c->rax = 0; return; }
     W64(c->gs_base + TEB_FIBER_DATA, 0);
-    if (!f->owns_cpu) { f->magic = 0; free(f); }
+    f->magic = 0;
+    if (!f->owns_cpu) free(f);
+    /* shortcut: converting a created fiber leaves its host stack and CPU64 allocated while the thread keeps running on them. */
     c->rax = 1;
 }
 

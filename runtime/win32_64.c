@@ -772,6 +772,22 @@ static void *win_thread_tramp(void *p) {
     return (void *)(uintptr_t)r;
 }
 
+void win32_notify_thread_exit(void) {
+    /* Wake WaitForSingleObject/MultipleObjects when a fiber exits via pthread_exit(). */
+    pthread_mutex_lock(&g_wh_mu);
+    WinHandleObj *ho = g_cur_thread_ho;
+    g_cur_thread_ho = NULL;
+    if (ho) {
+        ho->cpu = NULL;
+        ho->finished = 1;
+        pthread_cond_broadcast(&ho->ev_cv);
+        if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
+        wh_free_locked(ho);
+    }
+    pthread_mutex_unlock(&g_wh_mu);
+    g_tls_cpu = NULL;
+}
+
 static void w_CreateThread(CPU64 *c, void *ud) {
     (void)ud;
     WinHandleObj *ho = (WinHandleObj *)calloc(1, sizeof(WinHandleObj));

@@ -65,6 +65,7 @@ void     w_D3DReflect(CPU64 *c, void *ud); /* d3dcompiler_reflect.c */
 int      d3d12_try_create_swapchain(uint64_t p_dev, uint64_t hwnd, uint32_t w, uint32_t h,
                                     uint32_t fmt, uint32_t buf_cnt, uint64_t pp_sc);
 FILE    *win32_file_ptr(uint64_t va);
+void     win32_notify_thread_exit(void);
 void     win32_desktop_size(int *w, int *h);
 
 #endif /* ELF64_RECOMP_WIN64_ABI_H */

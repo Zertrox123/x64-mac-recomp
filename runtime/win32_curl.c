@@ -191,6 +191,14 @@ static inline CPU64 *cb_cpu_for(CPU64 *owner) {
     return g_tls_cpu ? g_tls_cpu : owner;
 }
 
+__attribute__((weak)) FILE *win32_file_ptr(uint64_t va) {
+    return (FILE *)(uintptr_t)va;
+}
+
+static inline void *curl_file_arg(uint64_t arg) {
+    return arg ? (void *)win32_file_ptr(arg) : NULL;
+}
+
 /* Win64 FP callback helper for deprecated CURLOPT_PROGRESSFUNCTION:
  * int cb(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow)
  *   arg0 -> rcx
@@ -535,13 +543,13 @@ static void w_curl_easy_setopt(CPU64 *c, void *ud) {
                 if (rc == CURLE_OK) rc = (curl_easy_setopt)(e->native, CURLOPT_WRITEDATA, e);
             } else {
                 rc = (curl_easy_setopt)(e->native, CURLOPT_WRITEFUNCTION, NULL);
-                if (rc == CURLE_OK) rc = (curl_easy_setopt)(e->native, CURLOPT_WRITEDATA, (void *)(uintptr_t)e->write_data);
+                if (rc == CURLE_OK) rc = (curl_easy_setopt)(e->native, CURLOPT_WRITEDATA, curl_file_arg(e->write_data));
             }
             c->rax = (uint64_t)(uint32_t)rc;
             return;
         case CURLOPT_WRITEDATA:
             e->write_data = arg;
-            if (!e->write_fn) rc = (curl_easy_setopt)(e->native, CURLOPT_WRITEDATA, (void *)(uintptr_t)arg);
+            if (!e->write_fn) rc = (curl_easy_setopt)(e->native, CURLOPT_WRITEDATA, curl_file_arg(arg));
             c->rax = (uint64_t)(uint32_t)rc;
             return;
 
@@ -552,13 +560,13 @@ static void w_curl_easy_setopt(CPU64 *c, void *ud) {
                 if (rc == CURLE_OK) rc = (curl_easy_setopt)(e->native, CURLOPT_READDATA, e);
             } else {
                 rc = (curl_easy_setopt)(e->native, CURLOPT_READFUNCTION, NULL);
-                if (rc == CURLE_OK) rc = (curl_easy_setopt)(e->native, CURLOPT_READDATA, (void *)(uintptr_t)e->read_data);
+                if (rc == CURLE_OK) rc = (curl_easy_setopt)(e->native, CURLOPT_READDATA, curl_file_arg(e->read_data));
             }
             c->rax = (uint64_t)(uint32_t)rc;
             return;
         case CURLOPT_READDATA:
             e->read_data = arg;
-            if (!e->read_fn) rc = (curl_easy_setopt)(e->native, CURLOPT_READDATA, (void *)(uintptr_t)arg);
+            if (!e->read_fn) rc = (curl_easy_setopt)(e->native, CURLOPT_READDATA, curl_file_arg(arg));
             c->rax = (uint64_t)(uint32_t)rc;
             return;
 
@@ -569,13 +577,17 @@ static void w_curl_easy_setopt(CPU64 *c, void *ud) {
                 if (rc == CURLE_OK) rc = (curl_easy_setopt)(e->native, CURLOPT_HEADERDATA, e);
             } else {
                 rc = (curl_easy_setopt)(e->native, CURLOPT_HEADERFUNCTION, NULL);
-                if (rc == CURLE_OK) rc = (curl_easy_setopt)(e->native, CURLOPT_HEADERDATA, (void *)(uintptr_t)e->header_data);
+                if (rc == CURLE_OK) rc = (curl_easy_setopt)(e->native, CURLOPT_HEADERDATA, curl_file_arg(e->header_data));
             }
             c->rax = (uint64_t)(uint32_t)rc;
             return;
         case CURLOPT_HEADERDATA:
             e->header_data = arg;
-            if (!e->header_fn) rc = (curl_easy_setopt)(e->native, CURLOPT_HEADERDATA, (void *)(uintptr_t)arg);
+            if (!e->header_fn) rc = (curl_easy_setopt)(e->native, CURLOPT_HEADERDATA, curl_file_arg(arg));
+            c->rax = (uint64_t)(uint32_t)rc;
+            return;
+        case CURLOPT_STDERR:
+            rc = (curl_easy_setopt)(e->native, CURLOPT_STDERR, curl_file_arg(arg));
             c->rax = (uint64_t)(uint32_t)rc;
             return;
 

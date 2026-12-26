@@ -199,6 +199,10 @@ static int fits(const DxbcPart *part, uint32_t off, uint32_t len) {
     return off <= part->size && len <= part->size - off;
 }
 
+static int fits_array(const DxbcPart *part, uint32_t off, uint32_t count, uint32_t elem_size) {
+    return elem_size > 0 && off <= part->size && count <= (part->size - off) / elem_size;
+}
+
 static const char *str_at(const DxbcPart *part, uint32_t off) {
     if (off >= part->size) return NULL;
     if (!memchr(part->data + off, 0, part->size - off)) return NULL;
@@ -213,10 +217,11 @@ static uint64_t gptr(const void *p)          { return (uint64_t)(uintptr_t)p; }
 static int find_part(const uint8_t *data, uint32_t size, const char *tag, DxbcPart *out) {
     if (size < 32 || rd_u32(data) != fourcc("DXBC")) return 0;
     uint32_t nparts = rd_u32(data + 28);
+    uint32_t max_parts = (size - 32) / 4;
+    if (nparts > max_parts) nparts = max_parts;
     uint32_t want = fourcc(tag);
     for (uint32_t i = 0; i < nparts; i++) {
         uint32_t pos = 32 + i * 4;
-        if (pos + 4 > size) return 0;
         uint32_t off = rd_u32(data + pos);
         if (off > size - 8) return 0;
         uint32_t psz = rd_u32(data + off + 4);
@@ -242,28 +247,28 @@ typedef struct {
 } RdefLayout;
 
 static int parse_type(const DxbcPart *rdef, const RdefLayout *lay,
-                      uint32_t off, int depth, ReflType *out);
+                      uint32_t off, int depth, uint32_t *budget, ReflType *out);
 
 static int parse_members(const DxbcPart *rdef, const RdefLayout *lay,
-                         uint32_t off, int depth, ReflType *out) {
+                         uint32_t off, int depth, uint32_t *budget, ReflType *out) {
     if (!out->member_count) return 1;
-    if (out->member_count > (rdef->size / (lay->member_size ? lay->member_size : 1))) return 0;
-    if (!fits(rdef, off, out->member_count * lay->member_size)) return 0;
+    if (!fits_array(rdef, off, out->member_count, lay->member_size)) return 0;
     out->members = (ReflType *)calloc(out->member_count, sizeof(ReflType));
     out->member_names = (const char **)calloc(out->member_count, sizeof(const char *));
     if (!out->members || !out->member_names) return 0;
     for (uint32_t i = 0; i < out->member_count; i++) {
         const uint8_t *rec = rdef->data + off + i * lay->member_size;
         out->member_names[i] = str_at(rdef, rd_u32(rec + 0));
-        if (!parse_type(rdef, lay, rd_u32(rec + 4), depth + 1, &out->members[i])) return 0;
+        if (!parse_type(rdef, lay, rd_u32(rec + 4), depth + 1, budget, &out->members[i])) return 0;
         out->members[i].offset = rd_u32(rec + 8);
     }
     return 1;
 }
 
 static int parse_type(const DxbcPart *rdef, const RdefLayout *lay,
-                      uint32_t off, int depth, ReflType *out) {
-    if (depth > 32 || !fits(rdef, off, lay->type_size)) return 0;
+                      uint32_t off, int depth, uint32_t *budget, ReflType *out) {
+    if (depth > 32 || !budget || *budget == 0 || !fits(rdef, off, lay->type_size)) return 0;
+    (*budget)--;
     const uint8_t *rec = rdef->data + off;
     out->class_       = rd_u16(rec + 0);
     out->type         = rd_u16(rec + 2);
@@ -275,11 +280,11 @@ static int parse_type(const DxbcPart *rdef, const RdefLayout *lay,
     if (lay->sm5 && lay->type_size >= 36) {
         out->name = str_at(rdef, rd_u32(rec + 32));
     }
-    return parse_members(rdef, lay, mem_off, depth, out);
+    return parse_members(rdef, lay, mem_off, depth, budget, out);
 }
 
 static int parse_var(const DxbcPart *rdef, const RdefLayout *lay,
-                     const uint8_t *rec, ReflVar *out) {
+                     const uint8_t *rec, uint32_t *budget, ReflVar *out) {
     out->name         = str_at(rdef, rd_u32(rec + 0));
     out->start_offset = rd_u32(rec + 4);
     out->size         = rd_u32(rec + 8);
@@ -299,7 +304,7 @@ static int parse_var(const DxbcPart *rdef, const RdefLayout *lay,
         out->start_sampler = 0xFFFFFFFFu;
     }
     out->type = (ReflType *)calloc(1, sizeof(ReflType));
-    return out->type && parse_type(rdef, lay, type_off, 0, out->type);
+    return out->type && parse_type(rdef, lay, type_off, 0, budget, out->type);
 }
 
 static int parse_rdef(const DxbcPart *rdef, ReflObj *obj) {
@@ -335,8 +340,9 @@ static int parse_rdef(const DxbcPart *rdef, ReflObj *obj) {
         if (mbs >= 12) lay.member_size = mbs;
     }
 
+    uint32_t type_budget = 16384u;
     if (cb_count) {
-        if (!fits(rdef, cb_off, cb_count * lay.cb_size)) return 0;
+        if (!fits_array(rdef, cb_off, cb_count, lay.cb_size)) return 0;
         obj->cbs = (ReflCB *)calloc(cb_count, sizeof(ReflCB));
         if (!obj->cbs) return 0;
         obj->cb_count = cb_count;
@@ -350,12 +356,12 @@ static int parse_rdef(const DxbcPart *rdef, ReflObj *obj) {
             cb->flags     = rd_u32(rec + 16);
             cb->type      = rd_u32(rec + 20);
             if (!cb->var_count) continue;
-            if (!fits(rdef, voff, cb->var_count * lay.var_size)) return 0;
+            if (!fits_array(rdef, voff, cb->var_count, lay.var_size)) return 0;
             cb->vars = (ReflVar *)calloc(cb->var_count, sizeof(ReflVar));
             if (!cb->vars) return 0;
             for (uint32_t k = 0; k < cb->var_count; k++) {
                 cb->vars[k].buffer = cb;
-                if (!parse_var(rdef, &lay, rdef->data + voff + k * lay.var_size, &cb->vars[k])) {
+                if (!parse_var(rdef, &lay, rdef->data + voff + k * lay.var_size, &type_budget, &cb->vars[k])) {
                     return 0;
                 }
             }
@@ -363,7 +369,7 @@ static int parse_rdef(const DxbcPart *rdef, ReflObj *obj) {
     }
 
     if (bind_count) {
-        if (!fits(rdef, bind_off, bind_count * lay.bind_size)) return 0;
+        if (!fits_array(rdef, bind_off, bind_count, lay.bind_size)) return 0;
         obj->bindings = (ReflBinding *)calloc(bind_count, sizeof(ReflBinding));
         if (!obj->bindings) return 0;
         obj->binding_count = bind_count;
@@ -400,7 +406,7 @@ static int parse_sig(const DxbcPart *part, SigForm form, ReflSig *out) {
     uint32_t off   = rd_u32(part->data + 4);
     uint32_t esz   = (form == SIG_PLAIN) ? 24 : (form == SIG_STREAM ? 28 : 32);
     if (!count) return 1;
-    if (!fits(part, off, count * esz)) return 0;
+    if (!fits_array(part, off, count, esz)) return 0;
     out->params = (ReflParam *)calloc(count, sizeof(ReflParam));
     if (!out->params) return 0;
     out->count = count;
@@ -470,11 +476,11 @@ static void parse_shex_info(const uint8_t *data, uint32_t size, ReflObj *obj) {
         if (op == 0x35u) { /* D3D10_SB_OPCODE_CUSTOMDATA */
             if (i + 1 >= num_dw) break;
             uint32_t clen = rd_u32(part.data + (i + 1) * 4);
-            if (clen == 0) break;
+            if (clen == 0 || clen > num_dw - i) break;
             i += clen;
             continue;
         }
-        if (len == 0) break;
+        if (len == 0 || len > num_dw - i) break;
         if (op == 0x9Bu && i + 3 < num_dw) { /* D3D11_SB_OPCODE_DCL_THREAD_GROUP */
             obj->tg_size[0] = rd_u32(part.data + (i + 1) * 4);
             obj->tg_size[1] = rd_u32(part.data + (i + 2) * 4);
@@ -699,6 +705,7 @@ static void r_GetCBByName(CPU64 *c, void *ud) {
 }
 
 static void write_binding(uint64_t d, const ReflBinding *b, int is_d3d12) {
+    memset((void *)(uintptr_t)d, 0, is_d3d12 ? 48 : 36);
     wr_u64(d + 0x00, gptr(b->name));
     wr_u32(d + 0x08, b->type);
     wr_u32(d + 0x0C, b->bind_point);
@@ -805,6 +812,7 @@ static void cb_GetDesc(CPU64 *c, void *ud) {
     ReflCB *cb = (ReflCB *)(uintptr_t)c->rcx;
     uint64_t d = c->rdx;
     if (cb == &g_invalid_cb || !d) { c->rax = DR_E_FAIL; return; }
+    memset((void *)(uintptr_t)d, 0, 24);
     wr_u64(d + 0x00, gptr(cb->name));
     wr_u32(d + 0x08, cb->type);
     wr_u32(d + 0x0C, cb->var_count);
@@ -838,6 +846,7 @@ static void var_GetDesc(CPU64 *c, void *ud) {
     ReflVar *v = (ReflVar *)(uintptr_t)c->rcx;
     uint64_t d = c->rdx;
     if (v == &g_invalid_var || !d) { c->rax = DR_E_FAIL; return; }
+    memset((void *)(uintptr_t)d, 0, 48);
     wr_u64(d + 0x00, gptr(v->name));
     wr_u32(d + 0x08, v->start_offset);
     wr_u32(d + 0x0C, v->size);
@@ -873,6 +882,7 @@ static void type_GetDesc(CPU64 *c, void *ud) {
     ReflType *t = (ReflType *)(uintptr_t)c->rcx;
     uint64_t d = c->rdx;
     if (t == &g_invalid_type || !d) { c->rax = DR_E_FAIL; return; }
+    memset((void *)(uintptr_t)d, 0, 40);
     wr_u32(d + 0x00, t->class_);
     wr_u32(d + 0x04, t->type);
     wr_u32(d + 0x08, t->rows);
