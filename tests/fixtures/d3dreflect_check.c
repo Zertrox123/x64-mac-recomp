@@ -470,8 +470,9 @@ static void test_d3d12_reflection_full(RTShimFn fn, void *ud) {
     /* Variable 0: Scale + default value */
     uint64_t v0 = call_com(cb, 1, 0, 0, 0, 0);
     uint8_t vdesc[48];
-    memset(vdesc, 0, sizeof(vdesc));
+    memset(vdesc, 0xCC, sizeof(vdesc));
     assert(call_com(v0, 0, (uint64_t)(uintptr_t)vdesc, 0, 0, 0) == 0);
+    for (size_t i = 0x14; i < 0x18; i++) assert(vdesc[i] == 0);
     assert(strcmp(*(const char **)(vdesc + 0), "Scale") == 0);
     assert(*(uint32_t *)(vdesc + 8) == 0);
     assert(*(uint32_t *)(vdesc + 12) == 16);
@@ -485,8 +486,9 @@ static void test_d3d12_reflection_full(RTShimFn fn, void *ud) {
     assert(v1 == call_com(cb, 2, (uint64_t)(uintptr_t)"Light", 0, 0, 0));
     uint64_t t1 = call_com(v1, 1, 0, 0, 0, 0);
     uint8_t tdesc[40];
-    memset(tdesc, 0, sizeof(tdesc));
+    memset(tdesc, 0xCC, sizeof(tdesc));
     assert(call_com(t1, 0, (uint64_t)(uintptr_t)tdesc, 0, 0, 0) == 0);
+    for (size_t i = 0x1C; i < 0x20; i++) assert(tdesc[i] == 0);
     assert(*(uint32_t *)(tdesc + 0) == 5);  /* D3D_SVC_STRUCT */
     assert(*(uint32_t *)(tdesc + 20) == 2); /* Members */
     assert(strcmp(*(const char **)(tdesc + 32), "LightData") == 0);
@@ -515,6 +517,7 @@ static void test_d3d12_reflection_full(RTShimFn fn, void *ud) {
     assert(*(uint32_t *)(bdesc + 0x1C) == 4);  /* Dimension */
     assert(*(uint32_t *)(bdesc + 0x24) == 5);  /* Space */
     assert(*(uint32_t *)(bdesc + 0x28) == 11); /* uID */
+    for (size_t i = 0x2C; i < 0x30; i++) assert(bdesc[i] == 0);
     memset(bdesc, 0, sizeof(bdesc));
     assert(call_com(refl, 11, (uint64_t)(uintptr_t)"Globals", (uint64_t)(uintptr_t)bdesc, 0, 0) == 0);
     assert(*(uint32_t *)(bdesc + 0x24) == 2);  /* Space */
@@ -559,6 +562,101 @@ static void test_d3d11_binding_boundary(RTShimFn fn, void *ud) {
     printf("  [PASS] d3d11_binding_boundary\n");
 }
 
+static void test_malformed_dxbc_hardening(RTShimFn fn, void *ud) {
+    uint64_t refl = 0;
+
+    /* 1. Huge part count in DXBC header must not overflow find_part */
+    uint8_t huge_parts[40];
+    memset(huge_parts, 0, sizeof(huge_parts));
+    memcpy(huge_parts, "DXBC", 4);
+    uint32_t sz = sizeof(huge_parts), nparts = 0x40000000u;
+    memcpy(huge_parts + 24, &sz, 4);
+    memcpy(huge_parts + 28, &nparts, 4);
+    assert(call_d3dreflect(fn, ud, huge_parts, sizeof(huge_parts), kIID_ID3D12ShaderReflection, &refl) == 0);
+    assert(call_com(refl, 2, 0, 0, 0, 0) == 0);
+
+    /* 2. 32-bit multiplication overflow in parse_rdef (0x40000000 * 24 wraps to 0) */
+    {
+        Buf b = {0};
+        buf_u32(&b, 0x40000000u); /* cb_count */
+        buf_u32(&b, 60);          /* cb_off */
+        buf_u32(&b, 0); buf_u32(&b, 0);
+        buf_u32(&b, 0xffff0500u); buf_u32(&b, 0); buf_u32(&b, 0);
+        buf_append(&b, "RD11", 4);
+        buf_u32(&b, 60); buf_u32(&b, 24); buf_u32(&b, 32); buf_u32(&b, 40); buf_u32(&b, 36); buf_u32(&b, 12); buf_u32(&b, 0);
+        ChunkDef ch[1] = { {"RDEF", b.buf, (uint32_t)b.len} };
+        size_t dxsz = 0;
+        uint8_t *dx = build_dxbc(ch, 1, &dxsz);
+        assert(call_d3dreflect(fn, ud, dx, dxsz, kIID_ID3D12ShaderReflection, &refl) == 0x80004005ULL);
+        free(dx); free(b.buf);
+    }
+
+    /* 3. 32-bit multiplication overflow in parse_sig (0x0AAAAAAB * 24 wraps to 8) */
+    {
+        Buf b = {0};
+        buf_u32(&b, 0x0AAAAAABu);
+        buf_u32(&b, 8);
+        buf_u32(&b, 0); buf_u32(&b, 0);
+        ChunkDef ch[1] = { {"ISGN", b.buf, (uint32_t)b.len} };
+        size_t dxsz = 0;
+        uint8_t *dx = build_dxbc(ch, 1, &dxsz);
+        assert(call_d3dreflect(fn, ud, dx, dxsz, kIID_ID3D12ShaderReflection, &refl) == 0x80004005ULL);
+        free(dx); free(b.buf);
+    }
+
+    /* 4. Huge CUSTOMDATA length in SHEX must break instead of wrapping forever */
+    {
+        Buf b = {0};
+        buf_u32(&b, 0x00050050u); /* cs_5_0 */
+        buf_u32(&b, 5);
+        buf_u32(&b, 0x35u);       /* D3D10_SB_OPCODE_CUSTOMDATA */
+        buf_u32(&b, 0xFFFFFFFFu); /* wraps uint32_t if unchecked */
+        buf_u32(&b, 0);
+        ChunkDef ch[1] = { {"SHEX", b.buf, (uint32_t)b.len} };
+        size_t dxsz = 0;
+        uint8_t *dx = build_dxbc(ch, 1, &dxsz);
+        assert(call_d3dreflect(fn, ud, dx, dxsz, kIID_ID3D12ShaderReflection, &refl) == 0);
+        uint8_t desc[160];
+        memset(desc, 0, sizeof(desc));
+        assert(call_com(refl, 3, (uint64_t)(uintptr_t)desc, 0, 0, 0) == 0);
+        assert(*(uint32_t *)(desc + 0) == 0x00050050u);
+        assert(call_com(refl, 2, 0, 0, 0, 0) == 0);
+        free(dx); free(b.buf);
+    }
+
+    /* 5. Exponential RDEF type DAG (18 levels, 2 members each -> 2^18 visits) must hit node budget */
+    {
+        const uint32_t levels = 18;
+        Buf b = {0};
+        buf_u32(&b, 1); buf_u32(&b, 28); buf_u32(&b, 0); buf_u32(&b, 0);
+        buf_u32(&b, 0xffff0400u); buf_u32(&b, 0); buf_u32(&b, 0); /* SM4 */
+        /* CB (24B at 28) */
+        buf_u32(&b, 0); buf_u32(&b, 1); buf_u32(&b, 52); buf_u32(&b, 16); buf_u32(&b, 0); buf_u32(&b, 0);
+        /* Var (24B at 52), type_off = 76 */
+        buf_u32(&b, 0); buf_u32(&b, 0); buf_u32(&b, 16); buf_u32(&b, 0); buf_u32(&b, 76); buf_u32(&b, 0);
+        uint32_t types_base = 76;
+        uint32_t mems_base = types_base + levels * 16;
+        for (uint32_t i = 0; i < levels; i++) {
+            uint16_t mc = (i + 1 < levels) ? 2 : 0;
+            uint32_t moff = (i + 1 < levels) ? (mems_base + i * 24) : 0;
+            buf_u16(&b, 5); buf_u16(&b, 0); buf_u16(&b, 0); buf_u16(&b, 0);
+            buf_u16(&b, 0); buf_u16(&b, mc); buf_u32(&b, moff);
+        }
+        for (uint32_t i = 0; i + 1 < levels; i++) {
+            uint32_t next_type = types_base + (i + 1) * 16;
+            buf_u32(&b, 0); buf_u32(&b, next_type); buf_u32(&b, 0);
+            buf_u32(&b, 0); buf_u32(&b, next_type); buf_u32(&b, 4);
+        }
+        ChunkDef ch[1] = { {"RDEF", b.buf, (uint32_t)b.len} };
+        size_t dxsz = 0;
+        uint8_t *dx = build_dxbc(ch, 1, &dxsz);
+        assert(call_d3dreflect(fn, ud, dx, dxsz, kIID_ID3D12ShaderReflection, &refl) == 0x80004005ULL);
+        free(dx); free(b.buf);
+    }
+
+    printf("  [PASS] malformed_dxbc_hardening\n");
+}
+
 int main(void) {
     void *ud = NULL;
     RTShimFn fn = w_D3DReflect;
@@ -567,6 +665,7 @@ int main(void) {
     test_invalid_args(fn, ud);
     test_d3d12_reflection_full(fn, ud);
     test_d3d11_binding_boundary(fn, ud);
+    test_malformed_dxbc_hardening(fn, ud);
     printf("D3DREFLECT_CHECK PASS\n");
     return 0;
 }

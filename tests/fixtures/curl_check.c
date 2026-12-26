@@ -62,6 +62,17 @@ RTShimFn mono_bridge_find_shim(const char *name, void **out_userdata) {
     return NULL;
 }
 
+/* Test-only strong override verifying win32_curl routes FILE* options through win32_file_ptr. */
+static FILE *g_fake_body_fp = NULL, *g_fake_hdr_fp = NULL, *g_fake_err_fp = NULL;
+static int   g_file_ptr_calls = 0;
+FILE *win32_file_ptr(uint64_t va) {
+    g_file_ptr_calls++;
+    if (va == 0xF11E0001ULL) return g_fake_body_fp;
+    if (va == 0xF11E0002ULL) return g_fake_hdr_fp;
+    if (va == 0xF11E0003ULL) return g_fake_err_fp;
+    return (FILE *)(uintptr_t)va;
+}
+
 /* Test harness helper: call a registered Win64 shim with up to 6 integer args */
 static uint64_t call_shim(CPU64 *c, const char *name,
                           uint64_t a0, uint64_t a1, uint64_t a2,
@@ -581,6 +592,47 @@ int main(void) {
     call_shim(&cpu, "curl_easy_cleanup", 0, 0, 0, 0, 0, 0);
     call_shim(&cpu, "curl_slist_free_all", 0, 0, 0, 0, 0, 0);
     ok("null handle edge cases");
+
+    /* 11. Guest FILE* options (WRITEDATA, HEADERDATA, STDERR, and resetting WRITEFUNCTION to NULL) */
+    for (int pass = 0; pass < 2; pass++) {
+        g_fake_body_fp = tmpfile();
+        g_fake_hdr_fp = tmpfile();
+        g_fake_err_fp = tmpfile();
+        assert(g_fake_body_fp && g_fake_hdr_fp && g_fake_err_fp);
+        g_file_ptr_calls = 0;
+        start_server(&srv);
+        assert(pthread_create(&srv_tid, NULL, server_thread, &srv) == 0);
+        easy = call_shim(&cpu, "curl_easy_init", 0, 0, 0, 0, 0, 0);
+        snprintf(url, sizeof(url), "http://127.0.0.1:%u/file%d", srv.port, pass);
+        assert((int32_t)call_shim(&cpu, "curl_easy_setopt", easy, CURLOPT_URL, (uint64_t)(uintptr_t)url, 0, 0, 0) == CURLE_OK);
+        if (pass == 1) {
+            assert((int32_t)call_shim(&cpu, "curl_easy_setopt", easy, CURLOPT_WRITEFUNCTION, write_thunk, 0, 0, 0) == CURLE_OK);
+            assert((int32_t)call_shim(&cpu, "curl_easy_setopt", easy, CURLOPT_WRITEDATA, 0xF11E0001ULL, 0, 0, 0) == CURLE_OK);
+            assert((int32_t)call_shim(&cpu, "curl_easy_setopt", easy, CURLOPT_WRITEFUNCTION, 0, 0, 0, 0) == CURLE_OK);
+        } else {
+            assert((int32_t)call_shim(&cpu, "curl_easy_setopt", easy, CURLOPT_WRITEDATA, 0xF11E0001ULL, 0, 0, 0) == CURLE_OK);
+        }
+        assert((int32_t)call_shim(&cpu, "curl_easy_setopt", easy, CURLOPT_HEADERDATA, 0xF11E0002ULL, 0, 0, 0) == CURLE_OK);
+        assert((int32_t)call_shim(&cpu, "curl_easy_setopt", easy, CURLOPT_STDERR, 0xF11E0003ULL, 0, 0, 0) == CURLE_OK);
+        assert((int32_t)call_shim(&cpu, "curl_easy_perform", easy, 0, 0, 0, 0, 0) == CURLE_OK);
+        pthread_join(srv_tid, NULL);
+        close(srv.listen_fd);
+        call_shim(&cpu, "curl_easy_cleanup", easy, 0, 0, 0, 0, 0);
+
+        char fbuf[4096];
+        fflush(g_fake_body_fp); rewind(g_fake_body_fp);
+        size_t bn = fread(fbuf, 1, sizeof(fbuf) - 1, g_fake_body_fp);
+        fbuf[bn] = '\0';
+        assert(bn == strlen(kResponseBody) && strcmp(fbuf, kResponseBody) == 0);
+        fflush(g_fake_hdr_fp); rewind(g_fake_hdr_fp);
+        size_t hn = fread(fbuf, 1, sizeof(fbuf) - 1, g_fake_hdr_fp);
+        fbuf[hn] = '\0';
+        assert(strstr(fbuf, "X-Server-Tag: loopback-ok") != NULL);
+        assert(g_file_ptr_calls >= 3);
+        fclose(g_fake_body_fp); fclose(g_fake_hdr_fp); fclose(g_fake_err_fp);
+        g_fake_body_fp = g_fake_hdr_fp = g_fake_err_fp = NULL;
+    }
+    ok("guest FILE* routing through win32_file_ptr (WRITEDATA/HEADERDATA/STDERR/reset)");
 
     call_shim(&cpu, "curl_global_cleanup", 0, 0, 0, 0, 0, 0);
     rt_destroy_thread_cpu(&cpu);

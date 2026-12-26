@@ -70,6 +70,53 @@ static DWORD fiber_thread(void *param) {
     return 0;
 }
 
+/* Regression tests for win32_notify_thread_exit and ConvertFiberToThread on created fibers. */
+typedef struct {
+    void *self;
+    volatile int state;
+} FiberExitCtx;
+
+static void fiber_return_body(void *param) {
+    ((FiberExitCtx *)param)->state = 1;
+}
+static DWORD fiber_return_thread(void *param) {
+    FiberExitCtx *fx = (FiberExitCtx *)param;
+    if (!ConvertThreadToFiber(NULL)) return 1;
+    fx->self = CreateFiber(0, fiber_return_body, fx);
+    if (!fx->self) return 2;
+    SwitchToFiber(fx->self);
+    return 3;
+}
+
+static void fiber_self_delete_body(void *param) {
+    ((FiberExitCtx *)param)->state = 2;
+    DeleteFiber(read_cur_fiber());
+}
+static DWORD fiber_self_delete_thread(void *param) {
+    FiberExitCtx *fx = (FiberExitCtx *)param;
+    if (!ConvertThreadToFiber(NULL)) return 1;
+    fx->self = CreateFiber(0, fiber_self_delete_body, fx);
+    if (!fx->self) return 2;
+    SwitchToFiber(fx->self);
+    return 3;
+}
+
+static void fiber_convert_created_body(void *param) {
+    FiberExitCtx *fx = (FiberExitCtx *)param;
+    void *stale = read_cur_fiber();
+    if (!ConvertFiberToThread() || read_cur_fiber() != NULL) { fx->state = -1; return; }
+    SwitchToFiber(stale); /* magic cleared, must be a safe no-op */
+    fx->state = 3;
+}
+static DWORD fiber_convert_created_thread(void *param) {
+    FiberExitCtx *fx = (FiberExitCtx *)param;
+    if (!ConvertThreadToFiber(NULL)) return 1;
+    fx->self = CreateFiber(0, fiber_convert_created_body, fx);
+    if (!fx->self) return 2;
+    SwitchToFiber(fx->self);
+    return 3;
+}
+
 static DWORD slow_worker(void *param) {
     Sleep(150);
     *(volatile DWORD *)param = 1;
@@ -206,6 +253,27 @@ int main(void) {
         printf("FAIL: fibers steps=%lld data=%lld stack=%lld\n", fc.steps, fc.data_ok, fc.stack_ok);
         ExitProcess(20);
     }
+
+    /* WaitForSingleObject must wake when a fiber returns, deletes itself, or converts to thread */
+    FiberExitCtx fx;
+    memset(&fx, 0, sizeof(fx));
+    HANDLE fth = CreateThread(NULL, 0, fiber_return_thread, &fx, 0, NULL);
+    if (!fth || WaitForSingleObject(fth, 2000) != 0 || fx.state != 1) {
+        printf("FAIL: fiber return wake state=%d\n", fx.state); ExitProcess(21);
+    }
+    CloseHandle(fth);
+    memset(&fx, 0, sizeof(fx));
+    fth = CreateThread(NULL, 0, fiber_self_delete_thread, &fx, 0, NULL);
+    if (!fth || WaitForSingleObject(fth, 2000) != 0 || fx.state != 2) {
+        printf("FAIL: fiber self-delete wake state=%d\n", fx.state); ExitProcess(22);
+    }
+    CloseHandle(fth);
+    memset(&fx, 0, sizeof(fx));
+    fth = CreateThread(NULL, 0, fiber_convert_created_thread, &fx, 0, NULL);
+    if (!fth || WaitForSingleObject(fth, 2000) != 0 || fx.state != 3) {
+        printf("FAIL: fiber convert-created state=%d\n", fx.state); ExitProcess(23);
+    }
+    CloseHandle(fth);
 
     printf("WIN_SMOKE64 PASS dll=%d sum6=%lld lerp=%.2f teb=0x%llx threads=%lld/%lld fibers=%lld\n",
            win_dll_attached(), s6, lr, (unsigned long long)teb, ctx.cs_sum, ctx.atomic_sum, fc.steps);
