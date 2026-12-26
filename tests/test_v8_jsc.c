@@ -1050,8 +1050,8 @@ int main(void) {
         (1U << 24) | 58U,                                                /* nop */
         (7U << 24) | 110U, 0x00100032U, 0U, 0x00107E46U, 0U, 0x0010000AU, 0U, /* sample_pos r0.xy, t0.xyzw, r0.x */
         (5U << 24) | 111U | (1U << 11), 0x00100012U, 0U, 0x0010700AU, 0U,/* sample_info_uint r0.x, t0.x */
-        (5U << 24) | 191U, 0x00100012U, 0U, 0x0010700AU, 0U,             /* bufinfo r0.x, t0.x */
-        (5U << 24) | 191U, 0x00100022U, 0U, 0x0011E00AU, 0U,             /* bufinfo r0.y, u0.x */
+        (5U << 24) | 121U, 0x00100012U, 0U, 0x0010700AU, 0U,             /* bufinfo r0.x, t0.x (0x79) */
+        (5U << 24) | 121U, 0x00100022U, 0U, 0x0011E00AU, 0U,             /* bufinfo r0.y, u0.x (0x79) */
         (7U << 24) | 165U, 0x00100012U, 0U, 0x0010000AU, 0U, 0x0011E00AU, 5U, /* ld_raw r0.x, r0.x, u5.x */
         (7U << 24) | 166U, 0x0011E012U, 5U, 0x0010000AU, 0U, 0x0010000AU, 0U, /* store_raw u5.x, r0.x, r0.x */
         (1U << 24) | 62U                                                 /* ret */
@@ -1107,6 +1107,123 @@ int main(void) {
     g_cpu.rcx = h_tm; g_cpu.rdx = 15; fn_wfs(&g_cpu, NULL);
     assert(g_cpu.rax == 0x102);
     g_cpu.rcx = h_tm; fn_cls(&g_cpu, NULL);
+
+    /* 10g. Priority 1-3 regressions: VS buf slot >= 16, SV_Coverage != _gidx, SWITCH cf_depth,
+     * recursive SRWLOCK shared, zero-init _Mtx/_Cnd_timedwait, CP1252, WinHttpCrackUrl, SignalObjectAndWait. */
+    uint32_t vs_cb_toks[] = {
+        0x00010050U, 0U,
+        (4U << 24) | 89U, 0x00208000U, 0U, 1U, /* DCL_CONSTANT_BUFFER cb0[1] */
+        (1U << 24) | 62U /* ret */
+    };
+    vs_cb_toks[1] = (uint32_t)(sizeof(vs_cb_toks) / 4);
+    uint8_t vs_cb_dxbc[128];
+    memset(vs_cb_dxbc, 0, sizeof(vs_cb_dxbc));
+    memcpy(vs_cb_dxbc, "DXBC", 4);
+    W32((uint64_t)(uintptr_t)vs_cb_dxbc + 28, 1);
+    W32((uint64_t)(uintptr_t)vs_cb_dxbc + 32, 36);
+    memcpy(vs_cb_dxbc + 36, "SHEX", 4);
+    W32((uint64_t)(uintptr_t)vs_cb_dxbc + 40, (uint32_t)sizeof(vs_cb_toks));
+    memcpy(vs_cb_dxbc + 44, vs_cb_toks, sizeof(vs_cb_toks));
+    assert(dxbc_to_msl(vs_cb_dxbc, 44 + sizeof(vs_cb_toks), &tr) == 0 && tr.cb_buf_n == 1 && tr.cb_buf_slot[0] >= 16);
+    free(tr.msl_source);
+
+    uint32_t ps2_toks[] = {
+        0x00000050U, 0U,
+        (2U << 24) | 104U, 1U,                                       /* DCL_TEMPS 1 */
+        (4U << 24) | 54U, 0x00100012U, 0U, 0x0002300AU,              /* mov r0.x, vCoverage (reg_type=35) */
+        (3U << 24) | 76U, 0x0010000AU, 0U,                           /* switch r0.x */
+        (1U << 24) | 62U,                                            /* ret (inside switch: must not suppress trailing return) */
+        (1U << 24) | 23U,                                            /* endswitch */
+        (1U << 24) | 62U                                             /* ret */
+    };
+    ps2_toks[1] = (uint32_t)(sizeof(ps2_toks) / 4);
+    uint8_t ps2_dxbc[160];
+    memset(ps2_dxbc, 0, sizeof(ps2_dxbc));
+    memcpy(ps2_dxbc, "DXBC", 4);
+    W32((uint64_t)(uintptr_t)ps2_dxbc + 28, 1);
+    W32((uint64_t)(uintptr_t)ps2_dxbc + 32, 36);
+    memcpy(ps2_dxbc + 36, "SHEX", 4);
+    W32((uint64_t)(uintptr_t)ps2_dxbc + 40, (uint32_t)sizeof(ps2_toks));
+    memcpy(ps2_dxbc + 44, ps2_toks, sizeof(ps2_toks));
+    assert(dxbc_to_msl(ps2_dxbc, 44 + sizeof(ps2_toks), &tr) == 0 && tr.msl_source != NULL);
+    assert(strstr(tr.msl_source, "_gidx") == NULL);
+    assert(strstr(tr.msl_source, "0xFFFFFFFFu") != NULL);
+    /* Two returns: one inside switch, one at top-level. */
+    const char *r1 = strstr(tr.msl_source, "return o0;");
+    assert(r1 != NULL && strstr(r1 + 10, "return o0;") != NULL);
+    free(tr.msl_source);
+
+    /* Recursive SRWLOCK shared acquisitions must not deadlock. */
+    uint64_t srw = 0;
+    RTShimFn fn_srw_init = rt_find_shim("InitializeSRWLock", &tm_ud);
+    RTShimFn fn_srw_sh   = rt_find_shim("AcquireSRWLockShared", &tm_ud);
+    RTShimFn fn_srw_tsh  = rt_find_shim("TryAcquireSRWLockShared", &tm_ud);
+    RTShimFn fn_srw_rsh  = rt_find_shim("ReleaseSRWLockShared", &tm_ud);
+    RTShimFn fn_srw_tex  = rt_find_shim("TryAcquireSRWLockExclusive", &tm_ud);
+    RTShimFn fn_srw_rex  = rt_find_shim("ReleaseSRWLockExclusive", &tm_ud);
+    assert(fn_srw_init && fn_srw_sh && fn_srw_tsh && fn_srw_rsh && fn_srw_tex && fn_srw_rex);
+    g_cpu.rcx = (uint64_t)(uintptr_t)&srw; fn_srw_init(&g_cpu, NULL);
+    g_cpu.rcx = (uint64_t)(uintptr_t)&srw; fn_srw_sh(&g_cpu, NULL);
+    g_cpu.rcx = (uint64_t)(uintptr_t)&srw; fn_srw_tsh(&g_cpu, NULL); assert(g_cpu.rax == 1);
+    g_cpu.rcx = (uint64_t)(uintptr_t)&srw; fn_srw_tex(&g_cpu, NULL); assert(g_cpu.rax == 0);
+    g_cpu.rcx = (uint64_t)(uintptr_t)&srw; fn_srw_rsh(&g_cpu, NULL);
+    g_cpu.rcx = (uint64_t)(uintptr_t)&srw; fn_srw_rsh(&g_cpu, NULL);
+    g_cpu.rcx = (uint64_t)(uintptr_t)&srw; fn_srw_tex(&g_cpu, NULL); assert(g_cpu.rax == 1);
+    g_cpu.rcx = (uint64_t)(uintptr_t)&srw; fn_srw_rex(&g_cpu, NULL);
+
+    /* Zero-init MSVC _Mtx_t / _Cnd_t + _Cnd_timedwait timeout. */
+    uint64_t m_zero[10] = {0}, c_zero[10] = {0};
+    RTShimFn fn_mlk = rt_find_shim("_Mtx_lock", &tm_ud);
+    RTShimFn fn_mul = rt_find_shim("_Mtx_unlock", &tm_ud);
+    RTShimFn fn_ctw = rt_find_shim("_Cnd_timedwait", &tm_ud);
+    RTShimFn fn_mds = rt_find_shim("_Mtx_destroy_in_situ", &tm_ud);
+    RTShimFn fn_cds = rt_find_shim("_Cnd_destroy_in_situ", &tm_ud);
+    assert(fn_mlk && fn_mul && fn_ctw && fn_mds && fn_cds);
+    g_cpu.rcx = (uint64_t)(uintptr_t)m_zero; fn_mlk(&g_cpu, NULL); assert(g_cpu.rax == 0);
+    struct { int64_t sec; int32_t nsec; int32_t pad; } xt = { (int64_t)time(NULL), 0, 0 };
+    g_cpu.rcx = (uint64_t)(uintptr_t)c_zero; g_cpu.rdx = (uint64_t)(uintptr_t)m_zero; g_cpu.r8 = (uint64_t)(uintptr_t)&xt;
+    fn_ctw(&g_cpu, NULL); assert(g_cpu.rax == 2); /* _Thrd_timedout */
+    g_cpu.rcx = (uint64_t)(uintptr_t)m_zero; fn_mul(&g_cpu, NULL); assert(g_cpu.rax == 0);
+    g_cpu.rcx = (uint64_t)(uintptr_t)c_zero; fn_cds(&g_cpu, NULL);
+    g_cpu.rcx = (uint64_t)(uintptr_t)m_zero; fn_mds(&g_cpu, NULL);
+
+    /* CP1252 0x80 -> U+20AC (Euro sign). */
+    RTShimFn fn_mbw = rt_find_shim("MultiByteToWideChar", &tm_ud);
+    assert(fn_mbw);
+    uint8_t mb_euro = 0x80; uint16_t wc_euro = 0;
+    uint8_t mbw_stk[64] = {0};
+    CPU64 mcpu = g_cpu;
+    mcpu.rsp = (uint64_t)(uintptr_t)mbw_stk;
+    mcpu.rcx = 1252; mcpu.rdx = 0; mcpu.r8 = (uint64_t)(uintptr_t)&mb_euro; mcpu.r9 = 1;
+    W64(mcpu.rsp + 0x28, (uint64_t)(uintptr_t)&wc_euro); W64(mcpu.rsp + 0x30, 1);
+    fn_mbw(&mcpu, NULL); assert(mcpu.rax == 1 && wc_euro == 0x20AC);
+
+    /* WinHttpCrackUrl on HTTPS URL with port, path, and query. */
+    RTShimFn fn_cu = rt_find_shim("WinHttpCrackUrl", &tm_ud);
+    assert(fn_cu);
+    const char *u_ascii = "https://example.com:8443/api/v1?x=1";
+    uint16_t u_w[64] = {0}, u_host[32] = {0}, u_path[32] = {0}, u_ext[32] = {0};
+    for (size_t i = 0; u_ascii[i]; i++) u_w[i] = (uint8_t)u_ascii[i];
+    uint8_t uc[104] = {0};
+    W32((uint64_t)(uintptr_t)uc + 0, 104);
+    W64((uint64_t)(uintptr_t)uc + 24, (uint64_t)(uintptr_t)u_host); W32((uint64_t)(uintptr_t)uc + 32, 32);
+    W64((uint64_t)(uintptr_t)uc + 72, (uint64_t)(uintptr_t)u_path); W32((uint64_t)(uintptr_t)uc + 80, 32);
+    W64((uint64_t)(uintptr_t)uc + 88, (uint64_t)(uintptr_t)u_ext);  W32((uint64_t)(uintptr_t)uc + 96, 32);
+    g_cpu.rcx = (uint64_t)(uintptr_t)u_w; g_cpu.rdx = 0; g_cpu.r8 = 0; g_cpu.r9 = (uint64_t)(uintptr_t)uc;
+    fn_cu(&g_cpu, NULL);
+    assert(g_cpu.rax == 1 && R32((uint64_t)(uintptr_t)uc + 20) == 2 && R16((uint64_t)(uintptr_t)uc + 36) == 8443);
+    assert(u_host[0] == 'e' && u_path[0] == '/' && u_ext[0] == '?');
+
+    /* SignalObjectAndWait on auto-reset event. */
+    RTShimFn fn_cev = rt_find_shim("CreateEventA", &tm_ud);
+    RTShimFn fn_sow = rt_find_shim("SignalObjectAndWait", &tm_ud);
+    assert(fn_cev && fn_sow);
+    g_cpu.rcx = 0; g_cpu.rdx = 0; g_cpu.r8 = 0; g_cpu.r9 = 0;
+    fn_cev(&g_cpu, NULL);
+    uint64_t h_ev = g_cpu.rax;
+    g_cpu.rcx = h_ev; g_cpu.rdx = h_ev; g_cpu.r8 = 100; g_cpu.r9 = 0;
+    fn_sow(&g_cpu, NULL); assert(g_cpu.rax == 0);
+    g_cpu.rcx = h_ev; fn_cls(&g_cpu, NULL);
 
     /* 11. Dynamic x86_64 thunk fallback, VEH + RtlCaptureContext, POSIX DNS, thread cleanup, CRC32C */
     uint8_t thunk1[32] = {
