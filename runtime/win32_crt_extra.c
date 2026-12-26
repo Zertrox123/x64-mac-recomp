@@ -3711,6 +3711,7 @@ void rt_register_win32_extra(void) {
     rt_register_win32_steam();
     rt_register_win32_eos();
     rt_register_win32_net();
+    rt_register_win32_curl();
     rt_register_win32_gdi();
     rt_register_win32_audio();
     rt_register_win32_godot();

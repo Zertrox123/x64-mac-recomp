@@ -51,6 +51,7 @@ void     rt_register_win32_steam(void);
 void     rt_register_win32_eos(void);
 RTShimFn win32_eos_find_shim(const char *name, void **out_userdata);
 void     rt_register_win32_net(void);
+void     rt_register_win32_curl(void); /* libcurl.dll -> system libcurl */
 void     rt_register_win32_gdi(void);
 void     rt_register_win32_audio(void);
 void     rt_register_win32_godot(void);
