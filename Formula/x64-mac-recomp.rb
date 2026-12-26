@@ -1,8 +1,8 @@
 class X64MacRecomp < Formula
   desc "Static x86/x86-64 to Apple Silicon ARM64 recompiler for Windows & Linux binaries"
   homepage "https://github.com/Zertrox123/x64-mac-recomp"
-  url "https://github.com/Zertrox123/x64-mac-recomp/archive/refs/tags/v1.0.1.tar.gz"
-  sha256 "b4a5bac24ca4cffdc1c3ee0bc1ba60f53418dae30568eec10222fd69d85ce520"
+  url "https://github.com/Zertrox123/x64-mac-recomp/archive/refs/tags/v1.0.2.tar.gz"
+  sha256 "fd3a8fff5252945bb34b013e2ebb02e82d782bfc2e2171e8acd3787f36d5cc54"
   license "MIT"
   head "https://github.com/Zertrox123/x64-mac-recomp.git", branch: "main"
 
