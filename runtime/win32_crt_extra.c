@@ -905,6 +905,7 @@ typedef struct {
 
 typedef struct {
     void  *base;
+    void  *raw; /* page-aligned mmap base (differs from base when file offset isn't page-aligned) */
     size_t len;
 } WinMapView;
 
@@ -1000,7 +1001,7 @@ static void w_MapViewOfFile(CPU64 *c, void *ud) {
     void *ret = (uint8_t *)p + delta;
     pthread_mutex_lock(&g_win_map_mu);
     for (int i = 0; i < MAX_WIN_VIEWS; i++) {
-        if (!g_win_views[i].base) { g_win_views[i].base = ret; g_win_views[i].len = map_len; break; }
+        if (!g_win_views[i].base) { g_win_views[i].base = ret; g_win_views[i].raw = p; g_win_views[i].len = map_len; break; }
     }
     pthread_mutex_unlock(&g_win_map_mu);
     c->rax = (uint64_t)(uintptr_t)ret;
@@ -1013,8 +1014,9 @@ static void w_UnmapViewOfFile(CPU64 *c, void *ud) {
     pthread_mutex_lock(&g_win_map_mu);
     for (int i = 0; i < MAX_WIN_VIEWS; i++) {
         if (g_win_views[i].base == base) {
-            munmap(g_win_views[i].base, g_win_views[i].len);
+            munmap(g_win_views[i].raw ? g_win_views[i].raw : g_win_views[i].base, g_win_views[i].len);
             g_win_views[i].base = NULL;
+            g_win_views[i].raw = NULL;
             g_win_views[i].len = 0;
             dyn_x86_invalidate();
             break;
@@ -2658,7 +2660,6 @@ static void w_GetModuleHandleExA(CPU64 *c, void *ud) {
     } else {
         const char *name = (const char *)(uintptr_t)c->rdx;
         base = rt_find_module_base(name);
-        if (!base && name) base = win32_host_hmodule();
     }
     if (c->r8) W64(c->r8, base);
     c->rax = base ? 1 : 0;
@@ -3010,7 +3011,8 @@ static void w_fprintf(CPU64 *c, void *ud) {
         if (*fmt == '%') { buf[pos++] = '%'; fmt++; continue; }
         while (*fmt && (*fmt == '-' || *fmt == '+' || *fmt == '0' || *fmt == '#' || *fmt == '.' || (*fmt >= '0' && *fmt <= '9'))) fmt++;
         if (*fmt == 'l') { fmt++; if (*fmt == 'l') fmt++; }
-        else if (*fmt == 'z' || *fmt == 'h' || *fmt == 'I') fmt++;
+        else if (*fmt == 'I') { fmt++; if (fmt[0] == '6' && fmt[1] == '4') fmt += 2; else if (fmt[0] == '3' && fmt[1] == '2') fmt += 2; }
+        else if (*fmt == 'z' || *fmt == 'h') fmt++;
         char conv = *fmt ? *fmt++ : 0;
         if (!conv) break;
         if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {

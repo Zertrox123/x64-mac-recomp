@@ -149,27 +149,27 @@ static void sh_vkCreateInstance(CPU64 *c, void *ud) {
     local_ci.ppEnabledExtensionNames = exts;
     local_ci.enabledLayerCount = 0;
     local_ci.ppEnabledLayerNames = NULL;
-    /* Strip guest debug messenger/report pNext nodes anywhere in chain (callbacks are guest x86_64 code). */
+    /* Strip guest debug messenger/report pNext nodes only when present (avoids mutating const caller chains otherwise). */
     VkBaseOutStructure *pn_nodes[64];
-    int pn_cnt = 0;
-    const VkBaseInStructure *pn_head = NULL, *pn_tail = NULL;
+    int pn_cnt = 0, has_dbg_pn = 0;
+    const VkBaseInStructure *pn_head = NULL;
     const VkBaseInStructure *pn = (const VkBaseInStructure *)ci->pNext;
     while (pn && pn_cnt < 64) {
         if (pn->sType == 1000128004 /* VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT */ ||
             pn->sType == 1000011000 /* VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT */) {
+            has_dbg_pn = 1;
             pn = pn->pNext;
             continue;
         }
-        VkBaseOutStructure *node = (VkBaseOutStructure *)(uintptr_t)pn;
-        pn_nodes[pn_cnt++] = node;
+        pn_nodes[pn_cnt++] = (VkBaseOutStructure *)(uintptr_t)pn;
         if (!pn_head) pn_head = pn;
-        pn_tail = pn;
         pn = pn->pNext;
     }
-    (void)pn_tail;
-    for (int i = 0; i + 1 < pn_cnt; i++) pn_nodes[i]->pNext = pn_nodes[i + 1];
-    if (pn_cnt > 0) pn_nodes[pn_cnt - 1]->pNext = (VkBaseOutStructure *)(uintptr_t)pn;
-    local_ci.pNext = pn_head;
+    if (has_dbg_pn) {
+        for (int i = 0; i + 1 < pn_cnt; i++) pn_nodes[i]->pNext = pn_nodes[i + 1];
+        if (pn_cnt > 0) pn_nodes[pn_cnt - 1]->pNext = (VkBaseOutStructure *)(uintptr_t)pn;
+        local_ci.pNext = pn_head;
+    }
 
     /* shortcut: pass NULL for guest VkAllocationCallbacks because callback ptrs are guest x86_64 code; wrap via rt_invoke64 if a game requires custom allocators. */
     VkResult r = g_mvk_create_instance(&local_ci, NULL, out);

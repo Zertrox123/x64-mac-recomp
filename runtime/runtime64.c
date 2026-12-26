@@ -489,7 +489,9 @@ static void load_module_images(void) {
 #ifndef ELF64_ARCH32
 static void init_data_imports(char **argv, char **envp) {
     if (g_rt_data_import_count == 0) return;
-    map_exact_rw(g_rt_data_import_base, 0x4000, "data_imports");
+    size_t dimp_sz = (g_rt_data_import_count * sizeof(uint64_t) + 0x3FFFULL) & ~0x3FFFULL;
+    if (dimp_sz < 0x4000) dimp_sz = 0x4000;
+    map_exact_rw(g_rt_data_import_base, dimp_sz, "data_imports");
     for (size_t i = 0; i < g_rt_data_import_count; i++) {
         const char *name = g_rt_data_imports[i].name;
         uint64_t addr = g_rt_data_imports[i].addr;

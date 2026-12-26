@@ -220,9 +220,9 @@ struct D3D11ContextObj {
     D3D11ShaderObj      *ps;
     D3D11ShaderObj      *cs;
     D3D11InputLayoutObj *layout;
-    D3D11BufferObj      *vbs[8];
-    uint32_t             vb_strides[8];
-    uint32_t             vb_offsets[8];
+    D3D11BufferObj      *vbs[16];
+    uint32_t             vb_strides[16];
+    uint32_t             vb_offsets[16];
     D3D11BufferObj      *ib;
     uint32_t             ib_fmt;
     uint32_t             ib_offset;
@@ -364,8 +364,10 @@ static uint32_t dxgi_block_bytes(uint32_t fmt) {
 static uint32_t dxgi_bpp(uint32_t fmt) {
     switch (fmt) {
         case 60: case 61: case 62: case 63: case 64: case 65: return 1; /* R8 / A8 */
-        case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 56: case 57: case 58: case 59: return 2; /* RG8 / R16 */
-        case 10: case 11: case 12: case 13: case 14: return 8;  /* RGBA16 */
+        case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 56: case 57: case 58: case 59:
+        case 85: case 86: case 115: return 2; /* RG8 / R16 / B5G6R5 / B5G5R5A1 / B4G4R4A4 */
+        case 10: case 11: case 12: case 13: case 14:
+        case 19: case 20: case 44: case 45: return 8; /* RGBA16 / R32G8X24 */
         case 1:  case 2:  case 3:  case 4:  return 16;          /* RGBA32 */
         case 16: case 17: case 18: return 8;                    /* RG32 */
         default: return 4;                                      /* RGBA8 / BGRA8 / R32 / RG16 */
@@ -442,6 +444,7 @@ static MTLPixelFormat dxgi_to_mtl_pixel(uint32_t fmt) {
         case 97: case 98:          return MTLPixelFormatBC7_RGBAUnorm;
         case 99:                   return MTLPixelFormatBC7_RGBAUnorm_sRGB;
         case 19: case 20: case 44: case 45: return MTLPixelFormatDepth32Float_Stencil8;
+        case 67:                   return MTLPixelFormatRGB9E5Float;
         case 40:                   return MTLPixelFormatDepth32Float;
         case 55:                   return MTLPixelFormatDepth16Unorm; /* the unit of a depth bias depends on the format */
         case 5:  case 6:  case 7:  case 8:  return MTLPixelFormatInvalid; /* RGB32 has no Metal pixel format */
@@ -623,7 +626,7 @@ static void ctx_unbind_object(ComBase *b) {
         switch (b->kind) {
             case COM_BUFFER: {
                 D3D11BufferObj *buf = (D3D11BufferObj *)b;
-                for (int i = 0; i < 8; i++) if (ctx->vbs[i] == buf) ctx->vbs[i] = NULL;
+                for (int i = 0; i < 16; i++) if (ctx->vbs[i] == buf) ctx->vbs[i] = NULL;
                 if (ctx->ib == buf) ctx->ib = NULL;
                 for (int i = 0; i < 14; i++) {
                     if (ctx->vs_cbs[i] == buf) ctx->vs_cbs[i] = NULL;
@@ -1294,7 +1297,7 @@ static void dev_CreateInputLayout(CPU64 *c, void *ud) {
         il->elems[i].attr_idx = i;
         il->elems[i].slot_class = R32(e + 24);
         il->elems[i].step_rate  = R32(e + 28);
-        uint32_t sz = (fmt == 2 || fmt == 3 || fmt == 4) ? 16 : ((fmt == 6 || fmt == 7 || fmt == 8) ? 12 : ((fmt == 16 || fmt == 17 || fmt == 18 || fmt == 10 || fmt == 11 || fmt == 12 || fmt == 13 || fmt == 14) ? 8 : 4));
+        uint32_t sz = (fmt == 2 || fmt == 3 || fmt == 4) ? 16 : ((fmt == 6 || fmt == 7 || fmt == 8) ? 12 : dxgi_bpp(fmt));
         auto_off = off + sz;
     }
     W64(out_va, (uint64_t)(uintptr_t)il);
@@ -1769,7 +1772,7 @@ static void ctx_IASetVertexBuffers(CPU64 *c, void *ud) {
     uint64_t strides_va = win64_arg_i(c, 4);
     uint64_t offsets_va = win64_arg_i(c, 5);
     d3d11_lock();
-    for (uint32_t i = 0; i < num && start + i < 8; i++) {
+    for (uint32_t i = 0; i < num && start + i < 16; i++) {
         ctx->vbs[start + i] = bufs_va ? (D3D11BufferObj *)(uintptr_t)R64(bufs_va + i * 8ULL) : NULL;
         ctx->vb_strides[start + i] = strides_va ? R32(strides_va + i * 4ULL) : 0;
         ctx->vb_offsets[start + i] = offsets_va ? R32(offsets_va + i * 4ULL) : 0;
@@ -2511,7 +2514,7 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
                 }
                 for (uint32_t sl = 0; sl < 16; sl++) {
                     if (max_end[sl] == 0) continue;
-                    if (sl < 8 && ctx->vbs[sl] && ctx->vb_strides[sl] > 0) {
+                    if (sl < 16 && ctx->vbs[sl] && ctx->vb_strides[sl] > 0) {
                         vd.layouts[sl].stride = ctx->vb_strides[sl];
                         if (slot_cls[sl] == 1) {
                             if (slot_rate[sl] == 0) {
@@ -2653,7 +2656,7 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
         }
         [enc setViewport:vp];
 
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 16; i++) {
             if (ctx->vbs[i] && ctx->vbs[i]->mtl_buf) {
                 [enc setVertexBuffer:ctx->vbs[i]->mtl_buf offset:ctx->vb_offsets[i] atIndex:(NSUInteger)i];
             } else if (ctx->dev->zero_vb) {

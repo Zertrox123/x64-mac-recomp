@@ -1011,7 +1011,7 @@ void w_D3DReflect(CPU64 *c, void *ud) {
     int is_d3d12 = -1;
     if (memcmp(iid, kIID_ID3D12ShaderReflection, 16) == 0) {
         is_d3d12 = 1;
-    } else if (memcmp(iid, kIID_ID3D11ShaderReflection, 16) == 0) {
+    } else if (memcmp(iid, kIID_ID3D11ShaderReflection, 16) == 0 || memcmp(iid, kIID_IUnknown, 16) == 0) {
         is_d3d12 = 0;
     } else {
         c->rax = DR_E_NOINTERFACE;

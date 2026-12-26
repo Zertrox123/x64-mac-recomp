@@ -110,7 +110,7 @@ typedef struct {
     __strong id<MTLRenderPipelineState> pso;
 } D3D9PsoCache;
 
-#define D3D9_MAX_STREAMS 4
+#define D3D9_MAX_STREAMS 8
 typedef struct {
     int                          ready;
     uint32_t                     hwnd;

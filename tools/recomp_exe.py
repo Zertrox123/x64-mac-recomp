@@ -387,17 +387,25 @@ def analyze_exe(exe_path: str) -> ExePlan:
         plan.embedded_pck_offset = pck_off
         plan.embedded_pck_size = pck_sz
 
-    # 2. External .pck check
+    # 2. External .pck check (require GDPC magic so non-Godot audio/data .pck files don't trigger Godot mode)
+    def _is_godot_pck(path: str) -> bool:
+        try:
+            with open(path, "rb") as pf:
+                return pf.read(4) == b"GDPC"
+        except OSError:
+            return False
+
     stem = os.path.splitext(os.path.basename(exe_path))[0]
     cand_pck = os.path.join(game_root, f"{stem}.pck")
-    if os.path.isfile(cand_pck):
+    if os.path.isfile(cand_pck) and _is_godot_pck(cand_pck):
         plan.is_godot = True
         plan.external_pck = cand_pck
     else:
         for fn in sorted(os.listdir(game_root)):
-            if fn.lower().endswith(".pck") and os.path.isfile(os.path.join(game_root, fn)):
+            fp = os.path.join(game_root, fn)
+            if fn.lower().endswith(".pck") and os.path.isfile(fp) and _is_godot_pck(fp):
                 plan.is_godot = True
-                plan.external_pck = os.path.join(game_root, fn)
+                plan.external_pck = fp
                 break
 
     # 3. Godot C#/.NET directory check (data_*_windows_x86_64/GodotSharp.dll or sibling GodotSharp.dll)
@@ -436,7 +444,7 @@ def analyze_exe(exe_path: str) -> ExePlan:
         cand_data = ""
         for entry in sorted(os.listdir(game_root)):
             full = os.path.join(game_root, entry)
-            if entry.endswith("_Data") and os.path.isdir(full):
+            if entry.lower().endswith("_data") and os.path.isdir(full):
                 if (
                     os.path.isfile(os.path.join(full, "globalgamemanagers"))
                     or os.path.isfile(os.path.join(full, "data.unity3d"))
@@ -476,24 +484,36 @@ def analyze_exe(exe_path: str) -> ExePlan:
         sd = os.path.join(game_root, sub)
         if os.path.isdir(sd):
             scan_dirs.append(sd)
+    # Source mod DLLs live under <mod>/bin/{win64,x64}
+    for entry in sorted(os.listdir(game_root)):
+        for sub in (os.path.join(entry, "bin", "win64"), os.path.join(entry, "bin", "x64")):
+            sd = os.path.join(game_root, sub)
+            if os.path.isdir(sd):
+                scan_dirs.append(sd)
     if plan.is_unreal:
-        tp_root = os.path.join(game_root, "Engine", "Binaries", "ThirdParty")
-        if os.path.isdir(tp_root):
-            for dp, _, fns in os.walk(tp_root):
-                dp_low = os.path.relpath(dp, tp_root).lower()
-                if "win32" in dp_low or ("x86" in dp_low and "x86_64" not in dp_low):
-                    continue
-                if any(fn.lower().endswith(".dll") for fn in fns):
-                    scan_dirs.append(dp)
+        for dp, _, fns in os.walk(game_root):
+            rel_low = os.path.relpath(dp, game_root).replace("\\", "/").lower()
+            if "win32" in rel_low or ("x86" in rel_low and "x86_64" not in rel_low):
+                continue
+            if (
+                rel_low.startswith("engine/binaries/thirdparty/")
+                or rel_low.endswith("/binaries/win64")
+                or rel_low == "engine/binaries/win64"
+            ) and any(fn.lower().endswith(".dll") for fn in fns):
+                scan_dirs.append(dp)
     if plan.is_unity:
-        for sub in (
-            os.path.join("MonoBleedingEdge", "EmbedRuntime"),
-            os.path.join(os.path.basename(plan.unity_data_dir), "Plugins", "x86_64") if plan.unity_data_dir else "",
-        ):
-            if sub:
-                sd = os.path.join(game_root, sub)
-                if os.path.isdir(sd):
-                    scan_dirs.append(sd)
+        mono_emb = os.path.join(game_root, "MonoBleedingEdge", "EmbedRuntime")
+        if os.path.isdir(mono_emb):
+            scan_dirs.append(mono_emb)
+        if plan.unity_data_dir:
+            plug_root = os.path.join(plan.unity_data_dir, "Plugins")
+            if os.path.isdir(plug_root):
+                for dp, _, fns in os.walk(plug_root):
+                    rel_low = os.path.relpath(dp, plug_root).replace("\\", "/").lower()
+                    if "x86" in rel_low and "x86_64" not in rel_low:
+                        continue
+                    if any(fn.lower().endswith(".dll") for fn in fns):
+                        scan_dirs.append(dp)
 
     seen_dlls: Set[str] = set()
     for d in scan_dirs:
@@ -677,7 +697,7 @@ def prepare_godot_dotnet(plan: ExePlan, work_dir: str) -> Tuple[Optional[str], O
         low = fn.lower()
         if low.endswith(".dll"):
             # Skip Windows self-contained BCL DLLs so native macOS ARM64 Microsoft.NETCore.App provides them.
-            if low in bcl_dlls or low.startswith(("system.", "microsoft.")) and low != "microsoft.extensions.logging.abstractions.dll":
+            if low in bcl_dlls or (low.startswith("system.") and low not in ("system.io.hashing.dll",)):
                 continue
             info = inspect_pe(src)
             if not info.is_managed_il:

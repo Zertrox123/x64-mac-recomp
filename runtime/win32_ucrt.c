@@ -29,6 +29,9 @@ extern uint64_t win32_iob_ptr(uint32_t idx);
 
 static void w_u_ret0(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
 static void w_u_ret1(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
+static void w_u_ret_neg1(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)-1LL; }
+static uint64_t g_fake_locale[4]; /* valid zeroed _locale_t storage */
+static void w_create_locale(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)g_fake_locale; }
 
 /* ---- UCRT Math (double & float) ---- */
 #define DEF_MATH_D1(nm, fn) static void w_m_##nm(CPU64 *c, void *ud) { (void)ud; c->xmm[0].df[0] = fn(c->xmm[0].df[0]); }
@@ -381,6 +384,13 @@ static void w_crt_wmkdir(CPU64 *c, void *ud) {
 static void w_crt_rmdir(CPU64 *c, void *ud) {
     (void)ud;
     char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    c->rax = (uint64_t)(int64_t)rmdir(px);
+}
+static void w_crt_wrmdir(CPU64 *c, void *ud) {
+    (void)ud;
+    char u8[1024], px[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
+    win32_path_to_posix(u8, px, sizeof(px));
     c->rax = (uint64_t)(int64_t)rmdir(px);
 }
 static void w_crt_access(CPU64 *c, void *ud) {
@@ -1504,7 +1514,7 @@ void rt_register_win32_ucrt(void) {
     REG("rename", w_crt_rename); REG("_wrename", w_crt_wrename);
     REG("remove", w_crt_unlink); REG("_unlink", w_crt_unlink); REG("_wunlink", w_crt_wunlink);
     REG("_mkdir", w_crt_mkdir); REG("_wmkdir", w_crt_wmkdir);
-    REG("_rmdir", w_crt_rmdir); REG("_wrmdir", w_crt_rmdir);
+    REG("_rmdir", w_crt_rmdir); REG("_wrmdir", w_crt_wrmdir);
     REG("_access", w_crt_access); REG("_waccess", w_crt_waccess);
     REG("_stat64", w_stat64); REG("_stat64i32", w_stat64i32);
     REG("_wstat64", w_wstat64); REG("_wstat64i32", w_wstat64i32); REG("_wstat32i64", w_wstat32i64);
@@ -1637,7 +1647,7 @@ void rt_register_win32_ucrt(void) {
     REG("_tolower_l", w_wct_tolower); REG("_toupper_l", w_wct_toupper);
     REG("_towlower_l", w_wct_tolower); REG("_towupper_l", w_wct_toupper);
     REG("__pctype_func", w_pctype_func);
-    REG("_create_locale", w_u_ret1); REG("_free_locale", w_u_ret0);
+    REG("_create_locale", w_create_locale); REG("_free_locale", w_u_ret0);
     REG("_lock_locales", w_u_ret0); REG("_unlock_locales", w_u_ret0);
     REG("__tzname", w_tzname); REG("_ftime64", w_crt_ftime64); REG("_wutime64", w_u_ret0);
     REG("_strftime_l", w_u_ret0);
@@ -1667,7 +1677,7 @@ void rt_register_win32_ucrt(void) {
     REG("_findfirst64i32", w_crt_findfirst_a); REG("_findnext64i32", w_crt_findnext_a);
     REG("_wfindfirst64", w_wfindfirst64); REG("_wfindnext64", w_wfindnext64);
     REG("_getdrive", w_u_ret1); REG("_umask", w_u_ret0); REG("_wchmod", w_u_ret0);
-    REG("_kbhit", w_u_ret0); REG("_open_osfhandle", w_u_ret0); REG("_sopen", w_u_ret0); REG("_sopen_s", w_u_ret0);
+    REG("_kbhit", w_u_ret0); REG("_open_osfhandle", w_u_ret_neg1); REG("_sopen", w_u_ret_neg1); REG("_sopen_s", w_u_ret0);
     REG("_wfreopen", w_u_ret0); REG("_mktemp_s", w_u_ret0); REG("_splitpath_s", w_u_ret0);
     REG("_fpreset", w_u_ret0); REG("_controlfp_s", w_u_ret0); REG("_set_abort_behavior", w_u_ret0);
     REG("_wspawnv", w_u_ret0); REG("_wspawnve", w_u_ret0); REG("_wspawnvp", w_u_ret0); REG("_wspawnvpe", w_u_ret0);

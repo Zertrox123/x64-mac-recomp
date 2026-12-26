@@ -999,18 +999,23 @@ static void w_SteamAPI_UnregisterCallback(CPU64 *c, void *ud) {
     HostCallbackProxy *found = NULL;
     pthread_mutex_lock(&g_steam_mu);
     for (int i = 0; i < STEAM_MAX_CBS; i++) {
-        if (g_cb_proxies[i].used && g_cb_proxies[i].guest_cb == guest_cb && g_cb_proxies[i].api_call == 0) {
+        if (g_cb_proxies[i].used == 1 && g_cb_proxies[i].guest_cb == guest_cb && g_cb_proxies[i].api_call == 0) {
             found = &g_cb_proxies[i];
-            found->used = 0;
+            found->used = 2; /* keep reserved until native unregister completes */
             break;
         }
     }
     pthread_mutex_unlock(&g_steam_mu);
-    if (found && g_steam_live) {
-        void *dl = steam_dl();
-        typedef void (*UnregFn)(void *);
-        UnregFn fn = dl ? (UnregFn)dlsym(dl, "SteamAPI_UnregisterCallback") : NULL;
-        if (fn) fn(found);
+    if (found) {
+        if (g_steam_live) {
+            void *dl = steam_dl();
+            typedef void (*UnregFn)(void *);
+            UnregFn fn = dl ? (UnregFn)dlsym(dl, "SteamAPI_UnregisterCallback") : NULL;
+            if (fn) fn(found);
+        }
+        pthread_mutex_lock(&g_steam_mu);
+        found->used = 0;
+        pthread_mutex_unlock(&g_steam_mu);
     }
 }
 
@@ -1046,18 +1051,23 @@ static void w_SteamAPI_UnregisterCallResult(CPU64 *c, void *ud) {
     HostCallbackProxy *found = NULL;
     pthread_mutex_lock(&g_steam_mu);
     for (int i = 0; i < STEAM_MAX_CBS; i++) {
-        if (g_cb_proxies[i].used && g_cb_proxies[i].guest_cb == guest_cb && g_cb_proxies[i].api_call == hcall) {
+        if (g_cb_proxies[i].used == 1 && g_cb_proxies[i].guest_cb == guest_cb && g_cb_proxies[i].api_call == hcall) {
             found = &g_cb_proxies[i];
-            found->used = 0;
+            found->used = 2;
             break;
         }
     }
     pthread_mutex_unlock(&g_steam_mu);
-    if (found && g_steam_live) {
-        void *dl = steam_dl();
-        typedef void (*UnregFn)(void *, uint64_t);
-        UnregFn fn = dl ? (UnregFn)dlsym(dl, "SteamAPI_UnregisterCallResult") : NULL;
-        if (fn) fn(found, hcall);
+    if (found) {
+        if (g_steam_live) {
+            void *dl = steam_dl();
+            typedef void (*UnregFn)(void *, uint64_t);
+            UnregFn fn = dl ? (UnregFn)dlsym(dl, "SteamAPI_UnregisterCallResult") : NULL;
+            if (fn) fn(found, hcall);
+        }
+        pthread_mutex_lock(&g_steam_mu);
+        found->used = 0;
+        pthread_mutex_unlock(&g_steam_mu);
     }
 }
 
@@ -1081,17 +1091,25 @@ static void w_SteamAPI_RunCallbacks(CPU64 *c, void *ud) {
             g_evq_head = (g_evq_head + 1) % STEAM_MAX_QEVENTS;
             has = 1;
         }
-        pthread_mutex_unlock(&g_steam_mu);
-        if (!has) break;
-        for (int i = 0; i < STEAM_MAX_CBS; i++) {
-            if (!g_cb_proxies[i].used) continue;
+        if (!has) { pthread_mutex_unlock(&g_steam_mu); break; }
+        uint64_t fire_gcb[64];
+        int fire_is_res[64];
+        int fire_n = 0;
+        for (int i = 0; i < STEAM_MAX_CBS && fire_n < 64; i++) {
+            if (g_cb_proxies[i].used != 1) continue;
             if (ev.api_call && g_cb_proxies[i].api_call == ev.api_call) {
-                uint64_t gcb = g_cb_proxies[i].guest_cb;
+                fire_gcb[fire_n] = g_cb_proxies[i].guest_cb;
+                fire_is_res[fire_n++] = 1;
                 g_cb_proxies[i].used = 0;
-                steam_invoke_guest_cb_run3(c, gcb, ev.payload, false, ev.api_call);
             } else if (!ev.api_call && g_cb_proxies[i].api_call == 0 && g_cb_proxies[i].callback_id == ev.callback_id) {
-                steam_invoke_guest_cb_run1(c, g_cb_proxies[i].guest_cb, ev.payload);
+                fire_gcb[fire_n] = g_cb_proxies[i].guest_cb;
+                fire_is_res[fire_n++] = 0;
             }
+        }
+        pthread_mutex_unlock(&g_steam_mu);
+        for (int k = 0; k < fire_n; k++) {
+            if (fire_is_res[k]) steam_invoke_guest_cb_run3(c, fire_gcb[k], ev.payload, false, ev.api_call);
+            else steam_invoke_guest_cb_run1(c, fire_gcb[k], ev.payload);
         }
     }
     g_tls_cpu = prev_cpu;

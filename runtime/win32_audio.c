@@ -1412,23 +1412,23 @@ static void init_audio_vtables_impl(void) {
     g_mm_cap_dev_obj.lpVtbl = g_vt_mm_dev;
     g_cap_prop_store_obj.lpVtbl = g_vt_prop_store;
 
-    g_vt_xa2[4]  = t_void;
+    g_vt_xa2[4]  = t_ok;
     g_vt_xa2[5]  = rt_alloc_dynamic_thunk("IXAudio2::CreateSourceVoice", xa2_CreateSourceVoice, NULL);
     g_vt_xa2[6]  = rt_alloc_dynamic_thunk("IXAudio2::CreateSubmixVoice", xa2_CreateSubmixVoice, NULL);
     g_vt_xa2[7]  = rt_alloc_dynamic_thunk("IXAudio2::CreateMasteringVoice", xa2_CreateMasteringVoice, NULL);
-    g_vt_xa2[9]  = t_void;
+    g_vt_xa2[9]  = t_ok;
     g_vt_xa2[11] = rt_alloc_dynamic_thunk("IXAudio2::GetPerformanceData", xa2_GetPerfData, NULL);
     g_vt_xa2[12] = t_void;
 
     g_vt_xa2_27[3]  = rt_alloc_dynamic_thunk("IXAudio2_27::GetDeviceCount", xa27_GetDeviceCount, NULL);
     g_vt_xa2_27[4]  = rt_alloc_dynamic_thunk("IXAudio2_27::GetDeviceDetails", xa27_GetDeviceDetails, NULL);
-    g_vt_xa2_27[7]  = t_void;
+    g_vt_xa2_27[7]  = t_ok;
     g_vt_xa2_27[8]  = g_vt_xa2[5];
     g_vt_xa2_27[9]  = g_vt_xa2[6];
     g_vt_xa2_27[10] = rt_alloc_dynamic_thunk("IXAudio2_27::CreateMasteringVoice", xa2_CreateMasteringVoice, (void *)1);
-    g_vt_xa2_27[12] = t_void;
+    g_vt_xa2_27[12] = t_ok;
     g_vt_xa2_27[14] = g_vt_xa2[11];
-    g_vt_xa2_27[15] = t_void;
+    g_vt_xa2_27[15] = t_ok;
 
     g_vt_xa2_master[0]  = rt_alloc_dynamic_thunk("IXAudio2MasteringVoice::GetVoiceDetails", xa2m_GetVoiceDetails, NULL);
     g_vt_xa2_master[12] = rt_alloc_dynamic_thunk("IXAudio2MasteringVoice::SetVolume", xa2m_SetVolume, NULL);
@@ -1553,7 +1553,7 @@ void rt_register_win32_audio(void) {
     REG("xaudio2_9redist.dll!#1", w_XAudio2Create); REG("XAudio2Create", w_XAudio2Create);
     REG("xaudio2_9.dll!#1", w_XAudio2Create); REG("xaudio2_8.dll!#1", w_XAudio2Create);
     REG("XAudio2CreateWithVersionInfo", w_XAudio2Create);
-    REG("CreateAudioVolumeMeter", w_aud_ret0); REG("CreateAudioReverb", w_aud_ret0);
+    REG("CreateAudioVolumeMeter", w_aud_ret_inv); REG("CreateAudioReverb", w_aud_ret_inv);
     REG("CoCreateInstance", w_CoCreateInstance);
     REG("PropVariantClear", w_PropVariantClear);
     REG("iplContextCreate", w_aud_ret_err2); REG("iplHRTFCreate", w_aud_ret_err2);

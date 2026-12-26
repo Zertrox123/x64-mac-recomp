@@ -875,6 +875,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
 
     /* Decode SM4/SM5 instruction stream */
     int emitted_ret = 0;
+    int cf_depth = 0;
     int cs_skipped_op = 0;
     for (size_t p = 2; p < ntoks; ) {
         uint32_t tok0 = toks[p];
@@ -989,7 +990,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 decode_operand(toks, cur, end, &cond);
                 fmt_src(&cond, 0x1, ac, sizeof(ac));
                 sb_appendf(&sb, "    if (as_type<uint>(%s) %s 0u) {\n", ac, ((tok0 >> 18) & 1) ? "!=" : "==");
-            } else {
+            } else if (cf_depth == 0) {
                 emitted_ret = 1;
             }
             if (out->is_compute) {
@@ -1115,10 +1116,14 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             for (int i = 0; i < 4; i++) if (m & (1U << i)) proj[np++] = gsw[i];
             proj[np] = '\0';
             char off_str[300];
+            char uv_expr[512];
             if (opc == 127 || opc == 128) {
+                /* MSL gather() requires a compile-time constant offset; fold runtime int2 offset into UV. */
                 fmt_src(&soff, 0x3, a1, sizeof(a1));
-                snprintf(off_str, sizeof(off_str), ", as_type<int2>(%s)", a1);
+                snprintf(uv_expr, sizeof(uv_expr), "((%s) + float2(as_type<int2>(%s)) / float2(max(t%u.get_width(), 1u), max(t%u.get_height(), 1u)))", a0, a1, stex.idx[0], stex.idx[0]);
+                off_str[0] = '\0';
             } else {
+                snprintf(uv_expr, sizeof(uv_expr), "%s", a0);
                 snprintf(off_str, sizeof(off_str), ", int2(%d, %d)", aoff_u, aoff_v);
             }
             if (stex.idx[0] < 32 && ssamp.idx[0] < 16 && (tex_mask & (1U << stex.idx[0])) && (samp_mask & (1U << ssamp.idx[0])) && (tex_dim[stex.idx[0]] == 2 || (tex_dim[stex.idx[0]] >= 4 && tex_dim[stex.idx[0]] <= 6))) {
@@ -1126,6 +1131,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 char arr_arg[160] = "";
                 if (gdim == 4 || gdim == 6) { /* cube: direction vector, no texel offset */
                     fmt_src(&s0, 0x7, a0, sizeof(a0));
+                    snprintf(uv_expr, sizeof(uv_expr), "%s", a0);
                     off_str[0] = '\0';
                 }
                 if (gdim == 5 || gdim == 6) {
@@ -1137,14 +1143,14 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                     fmt_src(&sref, 0x1, a2, sizeof(a2));
                     if (out->cmp_samp_slot != 0xFF)
                         sb_appendf(&sb, "    %s = (_dxbc_cmp4(_scmp[%u], (%s), t%u.gather(s%u, %s%s%s, %s))).%s;\n",
-                                   ds, ssamp.idx[0], a2, stex.idx[0], ssamp.idx[0], a0, arr_arg, off_str, comp_names[ci], proj);
+                                   ds, ssamp.idx[0], a2, stex.idx[0], ssamp.idx[0], uv_expr, arr_arg, off_str, comp_names[ci], proj);
                     else
                         sb_appendf(&sb, "    %s = (float4(float4(%s) <= t%u.gather(s%u, %s%s%s, %s))).%s;\n",
-                                   ds, a2, stex.idx[0], ssamp.idx[0], a0, arr_arg, off_str, comp_names[ci], proj);
+                                   ds, a2, stex.idx[0], ssamp.idx[0], uv_expr, arr_arg, off_str, comp_names[ci], proj);
                 } else {
                     const char *wp = (tex_rtype[stex.idx[0]] != 0) ? "as_type<float4>(" : "(";
                     sb_appendf(&sb, "    %s = %st%u.gather(s%u, %s%s%s, %s)).%s;\n",
-                               ds, wp, stex.idx[0], ssamp.idx[0], a0, arr_arg, off_str, comp_names[ci], proj);
+                               ds, wp, stex.idx[0], ssamp.idx[0], uv_expr, arr_arg, off_str, comp_names[ci], proj);
                 }
             } else {
                 sb_appendf(&sb, "    %s = (float4(0.0)).%s;\n", ds, dm);
@@ -1567,6 +1573,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             out->ps_discards = 1;
             sb_appendf(&sb, "    if (as_type<uint>(%s) %s 0u) discard_fragment();\n", a0, nz ? "!=" : "==");
         } else if (opc == 31) { /* IF */
+            cf_depth++;
             cur = decode_operand(toks, cur, end, &s0);
             fmt_src(&s0, 0x1, a0, sizeof(a0));
             int nz = (tok0 >> 18) & 1;
@@ -1574,10 +1581,13 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         } else if (opc == 18) { /* ELSE */
             sb_appendf(&sb, "    } else {\n");
         } else if (opc == 21) { /* ENDIF */
+            if (cf_depth > 0) cf_depth--;
             sb_appendf(&sb, "    }\n");
         } else if (opc == 48) { /* LOOP */
+            cf_depth++;
             sb_appendf(&sb, "    while (true) {\n");
         } else if (opc == 22) { /* ENDLOOP */
+            if (cf_depth > 0) cf_depth--;
             sb_appendf(&sb, "    }\n");
         } else if (opc == 2) { /* BREAK */
             sb_appendf(&sb, "    break;\n");

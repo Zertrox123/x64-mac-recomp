@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 /* ---- 32-bit Win32 Window, Menu, Dialog, and GDI32 subsystem ---- */
 
@@ -624,11 +625,15 @@ static void u32_PeekMessage(CPU64 *c, void *ud) {
 static void u32_GetMessage(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t lpMsg = x86_arg(c, 0); stdcall_clean(c, 4);
-    ui32_pump_sdl();
     Msg32 m;
-    if (!msgq_pop(&m, 1)) {
-        m = (Msg32){ 0, WM_QUIT, g_quit_code, 0 };
-        g_quit_posted = 1;
+    for (;;) {
+        ui32_pump_sdl();
+        if (msgq_pop(&m, 1)) break;
+        if (g_quit_posted) {
+            m = (Msg32){ 0, WM_QUIT, g_quit_code, 0 };
+            break;
+        }
+        usleep(2000);
     }
     write_msg32(lpMsg, &m);
     c->rax = (m.msg == WM_QUIT) ? 0 : 1;
@@ -1001,13 +1006,16 @@ static void g32_CreatePen(CPU64 *c, void *ud) {
     if (o) o->color = cr;
     c->rax = hobj;
 }
+static uint32_t g_stock_objs[24];
 static void g32_GetStockObject(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t idx = x86_arg(c, 0); stdcall_clean(c, 1);
+    if (idx < 24 && g_stock_objs[idx]) { c->rax = g_stock_objs[idx]; return; }
     uint32_t cr = (idx == 0) ? 0x00FFFFFFU : (idx == 4 ? 0x00000000U : 0x00808080U);
     uint32_t hobj = gdi_alloc_handle(GDI32_BRUSH);
     Gdi32Obj *o = gdi_from_handle(hobj);
     if (o) o->color = cr;
+    if (idx < 24) g_stock_objs[idx] = hobj;
     c->rax = hobj;
 }
 static void g32_SelectObject(CPU64 *c, void *ud) {
@@ -1318,7 +1326,8 @@ static void g32_GetDIBits(CPU64 *c, void *ud) {
     uint32_t bits = x86_arg(c, 4), bmi = x86_arg(c, 5);
     stdcall_clean(c, 7);
     Gdi32Obj *o = gdi_from_handle(hbmp);
-    if (!o || o->kind != GDI32_BITMAP || !o->pixels || o->w <= 0 || o->h <= 0) { c->rax = 0; return; }
+    const uint32_t *px = o ? (o->pixels ? o->pixels : (const uint32_t *)(o->guest_bits ? RT_PTR(o->guest_bits) : NULL)) : NULL;
+    if (!o || o->kind != GDI32_BITMAP || !px || o->w <= 0 || o->h <= 0) { c->rax = 0; return; }
     int32_t bh = bmi ? (int32_t)R32(bmi + 8) : o->h;
     int top_down = (bh < 0);
     if (bmi) {
@@ -1335,7 +1344,7 @@ static void g32_GetDIBits(CPU64 *c, void *ud) {
         if (y >= o->h) break;
         int sy = top_down ? y : (o->h - 1 - y);
         memcpy((uint8_t *)RT_PTR(bits) + (size_t)row * (size_t)o->w * 4U,
-               o->pixels + (size_t)sy * (size_t)o->w, (size_t)o->w * 4U);
+               px + (size_t)sy * (size_t)o->w, (size_t)o->w * 4U);
         copied++;
     }
     c->rax = copied;

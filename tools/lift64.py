@@ -1328,9 +1328,22 @@ def lift_sse(insn: Insn) -> Optional[str]:
             return f"{{ Xmm128 _s; memset(&_s, 0, 16); memcpy(&_s, (const void *)RT_PTR({mm[1]}), {nbytes}); Xmm128 _r; memset(&_r, 0, 16); for (int _i=0; _i<{cnt}; _i++) _r.{df}[_i] = (uint64_t)({cast_t})_s.{sf}[_i]; {d} = _r; }}"
         return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; Xmm128 _r; memset(&_r, 0, 16); for (int _i=0; _i<{cnt}; _i++) _r.{df}[_i] = (uint64_t)({cast_t})_s.{sf}[_i]; {d} = _r; }}"
     cmp_preds = {
-        "eq": "(_a == _b)", "lt": "(_a < _b)", "le": "(_a <= _b)",
-        "unord": "(isnan(_a) || isnan(_b))", "neq": "!(_a == _b)",
-        "nlt": "!(_a < _b)", "nle": "!(_a <= _b)", "ord": "(!isnan(_a) && !isnan(_b))",
+        "eq": "(_a == _b)", "eq_oq": "(_a == _b)",
+        "lt": "(_a < _b)", "lt_os": "(_a < _b)", "lt_oq": "(_a < _b)",
+        "le": "(_a <= _b)", "le_os": "(_a <= _b)", "le_oq": "(_a <= _b)",
+        "unord": "(isnan(_a) || isnan(_b))", "unord_q": "(isnan(_a) || isnan(_b))", "unord_s": "(isnan(_a) || isnan(_b))",
+        "neq": "!(_a == _b)", "neq_uq": "!(_a == _b)", "neq_us": "!(_a == _b)",
+        "nlt": "!(_a < _b)", "nlt_us": "!(_a < _b)", "nlt_uq": "!(_a < _b)",
+        "nle": "!(_a <= _b)", "nle_us": "!(_a <= _b)", "nle_uq": "!(_a <= _b)",
+        "ord": "(!isnan(_a) && !isnan(_b))", "ord_q": "(!isnan(_a) && !isnan(_b))", "ord_s": "(!isnan(_a) && !isnan(_b))",
+        "eq_uq": "(isnan(_a) || isnan(_b) || _a == _b)", "eq_us": "(isnan(_a) || isnan(_b) || _a == _b)", "eq_os": "(_a == _b)",
+        "nge": "!(_a >= _b)", "nge_us": "!(_a >= _b)", "nge_uq": "!(_a >= _b)",
+        "ngt": "!(_a > _b)", "ngt_us": "!(_a > _b)", "ngt_uq": "!(_a > _b)",
+        "false": "0", "false_oq": "0", "false_os": "0",
+        "neq_oq": "(!isnan(_a) && !isnan(_b) && _a != _b)", "neq_os": "(!isnan(_a) && !isnan(_b) && _a != _b)",
+        "ge": "(_a >= _b)", "ge_os": "(_a >= _b)", "ge_oq": "(_a >= _b)",
+        "gt": "(_a > _b)", "gt_os": "(_a > _b)", "gt_oq": "(_a > _b)",
+        "true": "1", "true_uq": "1", "true_us": "1",
     }
     if m.startswith("cmp") and len(m) >= 7 and m[-2:] in ("ps", "pd", "ss", "sd") and m[3:-2] in cmp_preds:
         pred = cmp_preds[m[3:-2]]
@@ -2388,11 +2401,15 @@ def lift_avx(insn: Insn) -> Optional[str]:
             f"W64({mm[1]}, _r.q[0]); }}"
         )
 
-    # VEX AES-NI & PCLMULQDQ
+    # VEX AES-NI & PCLMULQDQ (128-bit XMM and 256-bit YMM lanes)
     if m in ("vaesenc", "vaesenclast", "vaesdec", "vaesdeclast"):
-        di = int(ops[0][3:])
+        di, is_ymm = _vec_idx(ops[0])
         fn = "f_aesenc" if m.startswith("vaesenc") else "f_aesdec"
         last = 1 if m.endswith("last") else 0
+        if is_ymm:
+            a_lo, a_hi = _read_ymm_pair(ops[1], nr)
+            b_lo, b_hi = _read_ymm_pair(ops[2], nr)
+            return f"{{ Xmm128 _al = {a_lo}, _ah = {a_hi}, _bl = {b_lo}, _bh = {b_hi}; c->xmm[{di}] = {fn}(_al, _bl, {last}); c->ymm_hi[{di}] = {fn}(_ah, _bh, {last}); }}"
         return f"c->xmm[{di}] = {fn}({read_xmm128(ops[1], nr)}, {read_xmm128(ops[2], nr)}, {last}); memset(&c->ymm_hi[{di}], 0, 16);"
     if m == "vaesimc":
         di = int(ops[0][3:])
@@ -2402,8 +2419,12 @@ def lift_avx(insn: Insn) -> Optional[str]:
         imm = parse_imm(ops[2])
         return f"c->xmm[{di}] = f_aeskeygenassist({read_xmm128(ops[1], nr)}, 0x{imm & 0xFF:x}U); memset(&c->ymm_hi[{di}], 0, 16);"
     if m == "vpclmulqdq":
-        di = int(ops[0][3:])
+        di, is_ymm = _vec_idx(ops[0])
         imm = parse_imm(ops[3])
+        if is_ymm:
+            a_lo, a_hi = _read_ymm_pair(ops[1], nr)
+            b_lo, b_hi = _read_ymm_pair(ops[2], nr)
+            return f"{{ Xmm128 _al = {a_lo}, _ah = {a_hi}, _bl = {b_lo}, _bh = {b_hi}; c->xmm[{di}] = f_pclmulqdq(_al, _bl, 0x{imm & 0xFF:x}U); c->ymm_hi[{di}] = f_pclmulqdq(_ah, _bh, 0x{imm & 0xFF:x}U); }}"
         return f"c->xmm[{di}] = f_pclmulqdq({read_xmm128(ops[1], nr)}, {read_xmm128(ops[2], nr)}, 0x{imm & 0xFF:x}U); memset(&c->ymm_hi[{di}], 0, 16);"
 
     # VEX MXCSR
@@ -2423,6 +2444,8 @@ def lift_avx(insn: Insn) -> Optional[str]:
         fld, bw, cnt = {"vpbroadcastb": ("b", 8, 16), "vpbroadcastw": ("w", 16, 8), "vpbroadcastd": ("d", 32, 4), "vpbroadcastq": ("q", 64, 2)}[m]
         if ops[1] in REG_INFO and REG_INFO[ops[1]][2] == "xmm":
             sv = f"c->{REG_INFO[ops[1]][0]}.{fld}[0]"
+        elif ops[1] in REG_INFO:
+            sv = f"(uint{bw}_t)({read_op(ops[1], bw, nr)})"
         else:
             sv = f"(uint{bw}_t)R{bw}({parse_mem(ops[1], nr)[1]})"
         if is_ymm:
@@ -3113,12 +3136,15 @@ def lift_insn(
 ) -> str:
     m, ops, pfx, nr = insn.mnemonic, insn.ops, insn.prefix, insn.next_addr
 
-    if m in ("nop", "endbr64", "endbr32", "rdsspq", "rdsspd", "incsspq", "incsspd",
+    if m in ("nop", "fnop", "endbr64", "endbr32", "rdsspq", "rdsspd", "incsspq", "incsspd",
              "pause", "clflush", "clflushopt", "clwb",
              "prefetch", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "prefetchw", "prefetchwt1",
              "prefetchit0", "prefetchit1", "<unknown>",
-             "fldcw", "fnclex", "fclex", "fninit", "finit", "fwait", "wait", "emms", "femms"):
+             "fnclex", "fclex", "fninit", "finit", "fwait", "wait", "emms", "femms"):
         return "/* nop */"
+    if m == "fldcw":
+        mm = parse_mem(ops[0], nr)
+        return f"c->fpu_cw = R16({mm[1]});" if mm is not None else "/* fldcw */"
     if m == "mfence":
         return "__atomic_thread_fence(__ATOMIC_SEQ_CST);"
     if m == "sfence":
@@ -3455,11 +3481,23 @@ def lift_insn(
 
     if m == "neg":
         w = infer_width(ops, nr, 64)
+        mm = parse_mem(ops[0], nr)
+        if pfx == "lock" and mm is not None:
+            ct = f"uint{w}_t"
+            return (
+                f"{{ {ct} *_p = ({ct} *)RT_PTR({mm[1]}), _old = __atomic_load_n(_p, __ATOMIC_RELAXED), _nv; "
+                f"do {{ _nv = ({ct})(0U - _old); }} while (!__atomic_compare_exchange_n(_p, &_old, _nv, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)); "
+                f"{'' if flags_dead else f'f_sub(c, 0, _old, {w});'} }}"
+            )
         if flags_dead:
             return f"{{ uint64_t _r = 0ULL - (uint64_t)({read_op(ops[0], w, nr)}); {write_op(ops[0], w, '_r', nr)}; }}"
         return f"{{ uint64_t _r = f_sub(c, 0, {read_op(ops[0], w, nr)}, {w}); {write_op(ops[0], w, '_r', nr)}; }}"
     if m == "not":
         w = infer_width(ops, nr, 64)
+        mm = parse_mem(ops[0], nr)
+        if pfx == "lock" and mm is not None:
+            ct = f"uint{w}_t"
+            return f"(void)__atomic_fetch_xor(({ct} *)RT_PTR({mm[1]}), ({ct})~({ct})0, __ATOMIC_SEQ_CST);"
         return f"{write_op(ops[0], w, f'~({read_op(ops[0], w, nr)})', nr)};"
     if m == "cmp":
         w = infer_width(ops, nr, 64)
@@ -3733,10 +3771,14 @@ def lift_insn(
     if m in ("bsf", "tzcnt"):
         w = op_width(ops[0], nr) or 64
         s = read_op(ops[1], w, nr)
-        zero_stmt = f"{write_op(ops[0], w, str(w) + 'ULL', nr)};" if m == "tzcnt" else ""
+        if m == "bsf":
+            return (
+                f"{{ uint64_t _s = {s}; if (_s == 0) {{ c->zf = 1; }} "
+                f"else {{ c->zf = 0; {write_op(ops[0], w, '__builtin_ctzll(_s)', nr)}; }} }}"
+            )
         return (
-            f"{{ uint64_t _s = {s}; if (_s == 0) {{ c->zf = 1; c->cf = 1; {zero_stmt} }} "
-            f"else {{ c->zf = 0; c->cf = 0; {write_op(ops[0], w, '__builtin_ctzll(_s)', nr)}; }} }}"
+            f"{{ uint64_t _s = {s}; if (_s == 0) {{ c->zf = 0; c->cf = 1; {write_op(ops[0], w, f'{w}ULL', nr)}; }} "
+            f"else {{ uint64_t _r = (uint64_t)__builtin_ctzll(_s); c->cf = 0; c->zf = (_r == 0); {write_op(ops[0], w, '_r', nr)}; }} }}"
         )
     if m in ("bsr", "lzcnt"):
         w = op_width(ops[0], nr) or 64
@@ -3794,7 +3836,7 @@ def lift_insn(
         return (
             "{ uint32_t _leaf = GET32(c->rax); "
             "if (_leaf == 0) { SET32(c->rax, 1); SET32(c->rbx, 0x756e6547); SET32(c->rdx, 0x49656e69); SET32(c->rcx, 0x6c65746e); } "
-            "else if (_leaf == 1) { SET32(c->rax, 0x000306c3); SET32(c->rbx, 0); SET32(c->rcx, 0x00980201); SET32(c->rdx, 0x078bfbff); } "
+            "else if (_leaf == 1) { SET32(c->rax, 0x000306c3); SET32(c->rbx, 0); SET32(c->rcx, 0x00982201); SET32(c->rdx, 0x078bfbff); } "
             "else if (_leaf == 0x80000000U) { SET32(c->rax, 0x80000001U); SET32(c->rbx, 0); SET32(c->rcx, 0); SET32(c->rdx, 0); } "
             "else if (_leaf == 0x80000001U) { SET32(c->rax, 0); SET32(c->rbx, 0); SET32(c->rcx, 0x00000021U); SET32(c->rdx, 0x2c100800U); } "
             "else { SET32(c->rax, 0); SET32(c->rbx, 0); SET32(c->rcx, 0); SET32(c->rdx, 0); } }"
@@ -4637,7 +4679,25 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
 
     # Emit recomp_manifest.c binding all modules, imports, exports, and lifted functions.
     def _c_str(s: object) -> str:
-        return json.dumps(str(s), ensure_ascii=True)
+        # Emit UTF-8 octal escapes instead of json.dumps UTF-16 surrogates (rejected by clang C11 for non-BMP chars).
+        out = ['"']
+        for b in str(s).encode("utf-8", errors="surrogatepass"):
+            if b == 0x22:
+                out.append('\\"')
+            elif b == 0x5C:
+                out.append('\\\\')
+            elif b == 0x0A:
+                out.append('\\n')
+            elif b == 0x0D:
+                out.append('\\r')
+            elif b == 0x09:
+                out.append('\\t')
+            elif 0x20 <= b <= 0x7E:
+                out.append(chr(b))
+            else:
+                out.append(f'\\{b:03o}')
+        out.append('"')
+        return "".join(out)
 
     manifest_path = os.path.join(out_dir, "recomp_manifest.c")
     with open(manifest_path, "w") as f:

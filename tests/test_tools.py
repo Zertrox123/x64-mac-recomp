@@ -212,7 +212,7 @@ class TestLift64(unittest.TestCase):
         for txt, needle in (
             ("xchg dword ptr [r10], ecx", "__atomic_exchange_n"),
             ("mfence", "__atomic_thread_fence"),
-            ("cpuid", "0x00980201"),
+            ("cpuid", "0x00982201"),
             ("vcvtph2ps xmm0, xmm1", "rt_f16_to_f32"),
             ("vcvtps2ph xmm0, xmm1, 0x0", "rt_f32_to_f16"),
             ("shrx eax, ecx, edx", ">>"),
@@ -1148,6 +1148,43 @@ class TestPreflightScan(unittest.TestCase):
             r8 = audit_pe64.preflight_scan(p_den)
             self.assertEqual(r8["status"], "blocked")
             self.assertTrue(any(b["code"] == "DRM_DENUVO" for b in r8["blockers"]))
+
+
+class TestGameBlockersFixes(unittest.TestCase):
+    def test_lifter_avx_atomics_tzcnt_fldcw(self):
+        cases = (
+            ("vcmpgeps ymm0, ymm1, ymm2", "(_a >= _b)"),
+            ("vcmpgtps xmm0, xmm1, xmm2", "(_a > _b)"),
+            ("vcmpneq_oqps ymm0, ymm1, ymm2", "!isnan(_a)"),
+            ("vcmpfalseps xmm0, xmm1, xmm2", "0 ?"),
+            ("vcmptrueps xmm0, xmm1, xmm2", "1 ?"),
+            ("vpbroadcastd xmm0, eax", "GET32(c->rax)"),
+            ("vpbroadcastd ymm0, eax", "ymm_hi[0]"),
+            ("vaesenc ymm0, ymm1, ymm2", "ymm_hi[0] = f_aesenc"),
+            ("vpclmulqdq ymm0, ymm1, ymm2, 0x0", "ymm_hi[0] = f_pclmulqdq"),
+            ("lock not dword ptr [rax]", "__atomic_fetch_xor"),
+            ("lock neg dword ptr [rax]", "__atomic_compare_exchange_n"),
+            ("tzcnt eax, ebx", "c->zf = 0; c->cf = 1;"),
+            ("fldcw word ptr [rax]", "c->fpu_cw = R16("),
+            ("fnop", "/* nop */"),
+        )
+        for txt, needle in cases:
+            pfx, mnem, ops = lift64.parse_insn_text(txt)
+            ins = lift64.Insn(0x1000, 4, txt, pfx, mnem, ops)
+            unimpl = []
+            code = lift64.lift_insn(ins, {0x1000}, False, unimpl)
+            self.assertEqual(unimpl, [], f"unexpected unimpl on {txt}")
+            self.assertIn(needle, code, f"missing {needle!r} for {txt}: {code}")
+
+    def test_non_godot_pck_not_misdetected(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "game.exe")
+            with open(exe, "wb") as f:
+                f.write(TestPreflightScan._make_pe64_with_section(b".text"))
+            with open(os.path.join(d, "audio.pck"), "wb") as f:
+                f.write(b"AKPK\x01\x00\x00\x00") # Wwise bank, not GDPC
+            plan = recomp_exe.analyze_exe(exe)
+            self.assertFalse(plan.is_godot)
 
 
 if __name__ == "__main__":

@@ -63,7 +63,7 @@ def compile_one(
         ("cpu64.h", "runtime64.h", "win64_abi.h", "win32_common.h", "runtime32_common.h", "dxbc_msl.h",
          "vulkan64_gen.inc", "opengl64_gen.inc", "hostfxr_dotnet_gen.inc")
         if is_runtime
-        else ("cpu64.h", "runtime64.h")
+        else ("cpu64.h", "runtime64.h", "lifted_decls.h")
     )
     for hdr in hdrs:
         hp = os.path.join(extra_inc_dir, hdr) if (extra_inc_dir and os.path.exists(os.path.join(extra_inc_dir, hdr))) else os.path.join(RUNTIME_DIR, hdr)

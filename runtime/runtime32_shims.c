@@ -3382,7 +3382,7 @@ void rt_register_x86_32(void) {
     REG("wsock32.dll!#2", w32_bind);       REG("bind", w32_bind);
     REG("wsock32.dll!#3", w32_closesocket); REG("#3", w32_closesocket); REG("closesocket", w32_closesocket);
     REG("wsock32.dll!#4", w32_ret_neg1_3); REG("#4", w32_ret_neg1_3);
-    REG("wsock32.dll!#6", w32_getsockname); REG("#6", w32_getsockname); REG("getsockname", w32_getsockname);
+    REG("wsock32.dll!#6", w32_getsockname); REG("getsockname", w32_getsockname);
     REG("wsock32.dll!#7", w32_ret0_5);
     REG("ws2_32.dll!#16", w32_ret_neg1_4); REG("ws2_32.dll!#17", w32_recvfrom);
     REG("ws2_32.dll!#19", w32_ret_neg1_4); REG("ws2_32.dll!#111", w32_WSAGetLastError);

@@ -3431,12 +3431,9 @@ void rt_register_win32_compat(void) {
     REG("PropVariantInit", w_PropVariantInit);
     REG("SHCreateDirectoryExW", w_SHCreateDirectoryExW);
     REG("SHCreateDirectoryExA", w_SHCreateDirectoryExA);
-    REG("WinHttpQueryDataAvailable", w_c_ret0);
-    REG("WinHttpSetOption", w_c_ret1);
+    /* WinHttpQueryDataAvailable & WinHttpSetOption are registered by win32_net.c (libcurl-backed). */
     REG("InternetOpenW", w_c_ret0);
-    REG("InternetOpenA", w_c_ret0);
     REG("InternetOpenUrlW", w_c_ret0);
-    REG("InternetOpenUrlA", w_c_ret0);
     REG("GetIpForwardTable", w_c_ret_err5);
     REG("CheckTokenMembership", w_CheckTokenMembership);
     REG("LookupAccountSidW", w_c_ret0);

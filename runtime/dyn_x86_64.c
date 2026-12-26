@@ -464,10 +464,10 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         c->rdx = (uint32_t)(tsc >> 32);
         *p_pc = p; return 1;
     }
-    if (op2 == 0xA2) { /* CPUID */
+    if (op2 == 0xA2) { /* CPUID: advertise only features implemented by the fallback interpreter */
         uint32_t leaf = (uint32_t)c->rax;
-        if (leaf == 0) { c->rax = 7; c->rbx = 0x756e6547U; c->rdx = 0x49656e69U; c->rcx = 0x6c65746eU; }
-        else if (leaf == 1) { c->rax = 0x000306C3U; c->rbx = 0x00100800U; c->rcx = 0x7FFAFBBFU; c->rdx = 0xBFEBFBFFU; }
+        if (leaf == 0) { c->rax = 1; c->rbx = 0x756e6547U; c->rdx = 0x49656e69U; c->rcx = 0x6c65746eU; }
+        else if (leaf == 1) { c->rax = 0x000306C3U; c->rbx = 0x00100800U; c->rcx = 0x00800001U; c->rdx = 0x078BFBFFU; }
         else { c->rax = 0; c->rbx = 0; c->rcx = 0; c->rdx = 0; }
         *p_pc = p; return 1;
     }
@@ -661,6 +661,14 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         } else if (op2 == 0x11 && pfxF2) { /* MOVSD xmm/m64, xmm */
             if (is_reg) c->xmm[rm_reg].q[0] = c->xmm[reg].q[0];
             else        W64(ea, c->xmm[reg].q[0]);
+        } else if ((op2 == 0x6F || op2 == 0x7F) && !pfx66 && !pfxF3) { /* MMX MOVQ mm, mm/m64 */
+            if (to_rm) {
+                if (is_reg) c->mm[rm_reg & 7] = c->mm[reg & 7];
+                else        W64(ea, c->mm[reg & 7]);
+            } else {
+                if (is_reg) c->mm[reg & 7] = c->mm[rm_reg & 7];
+                else        c->mm[reg & 7] = R64(ea);
+            }
         } else if (to_rm) {
             if (is_reg) c->xmm[rm_reg] = c->xmm[reg];
             else        W128(ea, c->xmm[reg]);

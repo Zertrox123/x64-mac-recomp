@@ -170,6 +170,8 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
     mem_size = align_up(size_of_image, 0x4000)
     base = base_cursor
     next_cursor = align_up(base + mem_size, MODULE_STRIDE)
+    if next_cursor > THUNK_BASE:
+        raise ValueError(f"{path}: virtual address space overflow past THUNK_BASE (0x{THUNK_BASE:x})")
 
     mem = bytearray(mem_size)
     hdr_copy = min(size_of_headers, len(raw), mem_size)
@@ -256,13 +258,23 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
         for off in range(exc_rva, exc_rva + exc_sz - 11, 12):
             begin_rva, end_rva, unwind_rva = struct.unpack_from("<III", mod.mem, off)
             if begin_rva and end_rva > begin_rva:
-                uflags = (mod.mem[unwind_rva] >> 3) if unwind_rva < len(mod.mem) else 0
+                # Indirect RUNTIME_FUNCTION entry (bit 0 set): follow target RVA before reading UNWIND_INFO.
+                urva = unwind_rva
+                for _ in range(8):
+                    if not (urva & 1):
+                        break
+                    ref = urva & ~1
+                    if ref + 12 > len(mod.mem):
+                        urva = len(mod.mem)
+                        break
+                    urva = struct.unpack_from("<I", mod.mem, ref + 8)[0]
+                uflags = (mod.mem[urva] >> 3) if urva < len(mod.mem) else 0
                 if not (uflags & 4):
                     mod.pdata_funcs.append(base + begin_rva)
                     if uflags & 3:
                         mod.eh_funcs.append(base + begin_rva)
-                        ncodes = mod.mem[unwind_rva + 2] if unwind_rva + 3 < len(mod.mem) else 0
-                        tail = unwind_rva + 4 + ((ncodes + 1) & ~1) * 2
+                        ncodes = mod.mem[urva + 2] if urva + 3 < len(mod.mem) else 0
+                        tail = urva + 4 + ((ncodes + 1) & ~1) * 2
                         if tail + 4 <= len(mod.mem):
                             hrva = struct.unpack_from("<I", mod.mem, tail)[0]
                             if hrva:
@@ -413,6 +425,9 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
                     break
                 if attrs & 1 and int_rva and iat_rva:  # RVA-based (standard on x64)
                     dll_name = read_cstr(mod.mem, name_rva)
+                    dep_key = dll_name.lower()
+                    if dep_key in mod_by_dll and dep_key not in guest_deps[mod.dll_key]:
+                        guest_deps[mod.dll_key].append(mod_by_dll[dep_key].dll_key)
                     idx = 0
                     while int_rva + idx * 8 + 8 <= len(mod.mem) and iat_rva + idx * 8 + 8 <= len(mod.mem):
                         thunk = mod.r64(int_rva + idx * 8)

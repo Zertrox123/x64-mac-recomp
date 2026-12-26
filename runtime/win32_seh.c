@@ -629,7 +629,24 @@ int rt_seh_memory_fault(CPU64 *c, uint64_t fn_va, uint64_t fault_va, int is_writ
     W64((uint64_t)(uintptr_t)exc_rec + 40, fault_va);
     seh_capture_context(c, ctx_va);
     W64(ctx_va + 0x98, c->rsp); /* no return address has been pushed for this "call" */
-    if (!seh_unwind_leaf(fn_va, ctx_va)) return 0;
+    /* Offer hardware fault to registered Vectored Exception Handlers first, matching w_RaiseException. */
+    uint64_t vehs[SEH_MAX_VEH];
+    int nveh = 0;
+    pthread_mutex_lock(&g_veh_mu);
+    nveh = g_veh_count;
+    for (int i = 0; i < nveh; i++) vehs[i] = g_veh_list[i];
+    pthread_mutex_unlock(&g_veh_mu);
+    if (nveh > 0) {
+        uint64_t exc_ptrs[2] = { (uint64_t)(uintptr_t)exc_rec, ctx_va };
+        for (int i = 0; i < nveh; i++) {
+            int32_t disp = (int32_t)rt_invoke_win64(c, vehs[i], (uint64_t)(uintptr_t)exc_ptrs, 0, 0, 0, 0, 0);
+            if (disp == -1 /* EXCEPTION_CONTINUE_EXECUTION */) {
+                seh_apply_context(c, ctx_va);
+                return 1;
+            }
+        }
+    }
+    if (!seh_unwind_leaf(fn_va, ctx_va)) { *c = saved; return 0; }
     c->rsp = (c->rsp - 0x100ULL) & ~15ULL;
     int retry = seh_dispatch(c, exc_rec, ctx_buf);
     if (!retry) *c = saved;

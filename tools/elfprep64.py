@@ -208,6 +208,8 @@ def parse_elf64(path: str, base_cursor: int, is_main: bool) -> Tuple[ElfModule, 
     if e_type == ET_DYN:
         base = base_cursor
         next_cursor = align_up(base + vaddr_max, MODULE_STRIDE)
+        if next_cursor > THUNK_BASE:
+            raise ValueError(f"{path}: virtual address space overflow past THUNK_BASE (0x{THUNK_BASE:x})")
     else:
         # ET_EXEC uses fixed virtual addresses; reject low addresses below macOS __PAGEZERO.
         if vaddr_min < 0x100000000:

@@ -136,6 +136,7 @@ static void w_wglMakeCurrent(CPU64 *c, void *ud) {
     if (!hglrc) {
         g_cur_hglrc = 0;
         g_cur_hdc = 0;
+        SDL_GL_MakeCurrent(NULL, NULL);
         c->rax = 1;
         return;
     }
@@ -278,6 +279,11 @@ static void w_wglGetProcAddress(CPU64 *c, void *ud) {
     void *sud = NULL;
     RTShimFn fn = rt_find_shim(name, &sud);
     if (fn) {
+        /* Reject core/extension GL symbols missing on macOS OpenGL 4.1 instead of returning a no-op thunk. */
+        if (strncmp(name, "gl", 2) == 0 && fn == find_gl_gen_shim(name) && !gl64_resolve(name)) {
+            c->rax = 0;
+            return;
+        }
         c->rax = rt_alloc_dynamic_thunk(strdup(name), fn, sud);
         return;
     }

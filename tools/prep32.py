@@ -151,6 +151,8 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
         mem_size = align_up(size_of_image, 0x4000)
         base = orig_base if (idx == 0 and 0x00100000 <= orig_base < 0x18000000) else base_cursor
         base_cursor = align_up(max(base_cursor, base + mem_size), 0x01000000)
+        if base_cursor > THUNK_BASE_32:
+            raise ValueError(f"{path}: 32-bit virtual address space overflow past THUNK_BASE_32 (0x{THUNK_BASE_32:x})")
         delta = (base - orig_base) & 0xFFFFFFFF
 
         mem = bytearray(mem_size)

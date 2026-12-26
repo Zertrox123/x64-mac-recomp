@@ -262,7 +262,7 @@ pthread_mutex_t *win32_lookup_cs(uint64_t addr) {
 }
 
 /* ---- TLS slots (TlsAlloc / TlsGetValue / TlsSetValue) ---- */
-#define MAX_WIN_TLS 128
+#define MAX_WIN_TLS 1088
 static pthread_key_t g_win_tls_keys[MAX_WIN_TLS];
 static int           g_win_tls_used[MAX_WIN_TLS];
 static pthread_mutex_t g_win_tls_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -412,8 +412,24 @@ static void w_VirtualFree(CPU64 *c, void *ud) {
 }
 static void w_VirtualProtect(CPU64 *c, void *ud) {
     (void)ud;
+    uint64_t addr = c->rcx;
+    size_t sz = (size_t)c->rdx;
+    uint32_t np = (uint32_t)c->r8;
     if (c->r9) W32(c->r9, 0x04 /* PAGE_READWRITE */);
-    c->rax = 1;
+    if (!addr || sz == 0) { c->rax = 0; return; }
+    uint64_t pg = (uint64_t)getpagesize();
+    uint64_t lo = addr & ~(pg - 1ULL);
+    uint64_t hi = (addr + sz + pg - 1ULL) & ~(pg - 1ULL);
+    int prot = 0;
+    uint32_t base_p = np & 0xFFU;
+    if (base_p == 0x02 /* R */) prot = PROT_READ;
+    else if (base_p == 0x04 /* RW */ || base_p == 0x08 /* WC */) prot = PROT_READ | PROT_WRITE;
+    else if (base_p == 0x10 /* X */ || base_p == 0x20 /* RX */) prot = PROT_READ; /* guest code is lifted */
+    else if (base_p == 0x40 /* RWX */ || base_p == 0x80 /* XWC */) prot = PROT_READ | PROT_WRITE;
+    else if (base_p == 0x01 /* NOACCESS */) prot = PROT_NONE;
+    else prot = PROT_READ | PROT_WRITE;
+    if (np & 0x100U /* PAGE_GUARD */) prot = PROT_NONE;
+    c->rax = (mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), prot) == 0) ? 1 : 0;
 }
 
 void win32_set_last_error(uint32_t err) { g_last_error = err; }
@@ -1073,7 +1089,8 @@ static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int w
             wh_free_locked(single_ho);
             if (rc == ETIMEDOUT || was_closed) {
                 pthread_mutex_unlock(&g_wh_mu);
-                return was_closed ? 0 : 0x102;
+                if (was_closed) { win32_set_last_error(6U /* ERROR_INVALID_HANDLE */); return 0xFFFFFFFFU; }
+                return 0x102;
             }
         } else {
             g_wh_multi_waiters++;

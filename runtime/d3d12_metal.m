@@ -2647,7 +2647,7 @@ static void dev12_CreatePipelineState(CPU64 *c, void *ud) {
                 if (off + 16 <= total) { ms_bc = (const void *)(uintptr_t)R64(ptr + off); ms_sz = (size_t)R64(ptr + off + 8); }
                 off += 16;
                 break;
-            case 16: { /* RENDER_TARGET_FORMATS (36B -> align 8 = 40B) */
+            case 15: { /* RENDER_TARGET_FORMATS (36B -> align 8 = 40B) */
                 if (off + 36 <= total) {
                     uint32_t nrt = R32(ptr + off + 32);
                     if (nrt == 0) nrt = 1;
@@ -2658,8 +2658,11 @@ static void dev12_CreatePipelineState(CPU64 *c, void *ud) {
                 off += 40;
                 break;
             }
-            case 17: /* DEPTH_STENCIL_FORMAT (4B -> align 8 = 8B) */
+            case 16: /* DEPTH_STENCIL_FORMAT (4B -> align 8 = 8B) */
                 if (off + 4 <= total) pso->dsv_fmt = d12_dxgi_to_mtl_fmt(R32(ptr + off));
+                off += 8;
+                break;
+            case 17: /* SAMPLE_DESC (8B) */
                 off += 8;
                 break;
             default:
@@ -3271,7 +3274,7 @@ void rt_register_d3d12_64(void) {
     rt_register_shim("d3d12.dll!#102", w_D3D12GetDebugInterface, NULL);
     rt_register_shim("D3D12SerializeRootSignature", w_D3D12SerializeRootSignature, NULL);
     rt_register_shim("D3D12SerializeVersionedRootSignature", w_D3D12SerializeVersionedRootSignature, NULL);
-    rt_register_shim("D3D12CreateRootSignatureDeserializer", d12_stub_ok, NULL);
+    rt_register_shim("D3D12CreateRootSignatureDeserializer", w_d3dcompiler_enotimpl, NULL);
     rt_register_shim("D3D12CreateVersionedRootSignatureDeserializer", w_d3dcompiler_enotimpl, NULL);
     rt_register_shim("D3D12EnableExperimentalFeatures", d12_stub_ok, NULL);
     rt_register_shim("DXGIDeclareAdapterRemovalSupport", d12_stub_ok, NULL);
