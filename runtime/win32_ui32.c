@@ -30,8 +30,24 @@
 #define WM_PAINT           0x000FU
 #define WM_CLOSE           0x0010U
 #define WM_QUIT            0x0012U
+#define WM_INPUT           0x00FFU
+#define WM_KEYDOWN         0x0100U
+#define WM_KEYUP           0x0101U
+#define WM_CHAR            0x0102U
+#define WM_SYSKEYDOWN      0x0104U
+#define WM_SYSKEYUP        0x0105U
 #define WM_INITDIALOG      0x0110U
 #define WM_COMMAND         0x0111U
+#define WM_MOUSEMOVE       0x0200U
+#define WM_LBUTTONDOWN     0x0201U
+#define WM_LBUTTONUP       0x0202U
+#define WM_RBUTTONDOWN     0x0204U
+#define WM_RBUTTONUP       0x0205U
+#define WM_MBUTTONDOWN     0x0207U
+#define WM_MBUTTONUP       0x0208U
+#define WM_MOUSEWHEEL      0x020AU
+
+extern uint32_t w32_wait_multi_impl(uint32_t cnt, uint32_t handles, uint32_t wait_all, uint32_t ms);
 
 typedef struct {
     int      used;
@@ -101,6 +117,7 @@ typedef struct {
     int       w, h;
     uint32_t *pixels;  /* ARGB8888 host pixels */
     uint32_t  guest_bits; /* 32-bit guest VA if DIBSection */
+    size_t    guest_bytes;
 } Gdi32Obj;
 
 typedef struct {
@@ -130,6 +147,52 @@ static int        g_quit_posted = 0;
 static uint32_t   g_quit_code = 0;
 static uint32_t   g_active_hwnd = 0;
 static int        g_sdl_ready = -1; /* -1 uninit, 0 headless, 1 video ready */
+static uint8_t    g_vk_down[256];
+static uint8_t    g_vk_toggle[256];
+static int32_t    g_mouse_x = 0, g_mouse_y = 0;
+static uint32_t   g_mouse_btns = 0;
+static int32_t    g_cursor_cnt = 0;
+static int32_t    g_clip_active = 0, g_clip_l = 0, g_clip_t = 0, g_clip_r = 0, g_clip_b = 0;
+static int32_t    g_raw_mouse_enabled = 0;
+
+#define RAW_Q_SIZE 64
+#define RAW_H_BASE 0x46000000U
+typedef struct {
+    int32_t  dx, dy;
+    uint16_t btn_flags;
+    uint16_t btn_data;
+} RawMouseEv;
+static RawMouseEv g_raw_q[RAW_Q_SIZE];
+static uint32_t   g_raw_seq = 0;
+
+static uint32_t raw_push_mouse(int32_t dx, int32_t dy, uint16_t flags, uint16_t data) {
+    uint32_t seq = g_raw_seq++;
+    uint32_t slot = seq % RAW_Q_SIZE;
+    g_raw_q[slot] = (RawMouseEv){ dx, dy, flags, data };
+    return RAW_H_BASE + (seq & 0x00FFFFFFU);
+}
+
+typedef struct { uint32_t va; size_t bytes; } DibFreeEnt;
+#define DIB_FREE_MAX 256
+static DibFreeEnt g_dib_free[DIB_FREE_MAX];
+static int        g_dib_free_cnt = 0;
+
+static uint32_t dib_alloc_bits(size_t sz) {
+    if (!sz) sz = 16U;
+    for (int i = 0; i < g_dib_free_cnt; i++) {
+        if (g_dib_free[i].bytes >= sz && g_dib_free[i].bytes <= sz * 4U + 4096U) {
+            uint32_t va = g_dib_free[i].va;
+            g_dib_free[i] = g_dib_free[--g_dib_free_cnt];
+            memset(RT_PTR(va), 0, sz);
+            return va;
+        }
+    }
+    return rt_alloc32(sz);
+}
+static void dib_free_bits(uint32_t va, size_t bytes) {
+    if (!va || !bytes) return;
+    if (g_dib_free_cnt < DIB_FREE_MAX) g_dib_free[g_dib_free_cnt++] = (DibFreeEnt){ va, bytes };
+}
 
 static uint32_t colorref_to_argb(uint32_t cr) {
     uint32_t r = cr & 0xFFU;
@@ -263,6 +326,57 @@ static int msgq_pop(Msg32 *out, int remove_flag) {
     return 1;
 }
 
+static uint8_t sdl_scancode_to_vk(SDL_Scancode sc) {
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) return (uint8_t)('A' + (sc - SDL_SCANCODE_A));
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) return (uint8_t)('1' + (sc - SDL_SCANCODE_1));
+    if (sc == SDL_SCANCODE_0) return '0';
+    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) return (uint8_t)(0x70 + (sc - SDL_SCANCODE_F1));
+    switch (sc) {
+        case SDL_SCANCODE_RETURN:       return 0x0D;
+        case SDL_SCANCODE_ESCAPE:       return 0x1B;
+        case SDL_SCANCODE_BACKSPACE:    return 0x08;
+        case SDL_SCANCODE_TAB:          return 0x09;
+        case SDL_SCANCODE_SPACE:        return 0x20;
+        case SDL_SCANCODE_LEFT:         return 0x25;
+        case SDL_SCANCODE_UP:           return 0x26;
+        case SDL_SCANCODE_RIGHT:        return 0x27;
+        case SDL_SCANCODE_DOWN:         return 0x28;
+        case SDL_SCANCODE_INSERT:       return 0x2D;
+        case SDL_SCANCODE_DELETE:       return 0x2E;
+        case SDL_SCANCODE_HOME:         return 0x24;
+        case SDL_SCANCODE_END:          return 0x23;
+        case SDL_SCANCODE_PAGEUP:       return 0x21;
+        case SDL_SCANCODE_PAGEDOWN:     return 0x22;
+        case SDL_SCANCODE_CAPSLOCK:     return 0x14;
+        case SDL_SCANCODE_LSHIFT:       return 0xA0;
+        case SDL_SCANCODE_RSHIFT:       return 0xA1;
+        case SDL_SCANCODE_LCTRL:        return 0xA2;
+        case SDL_SCANCODE_RCTRL:        return 0xA3;
+        case SDL_SCANCODE_LALT:         return 0xA4;
+        case SDL_SCANCODE_RALT:         return 0xA5;
+        case SDL_SCANCODE_GRAVE:        return 0xC0;
+        case SDL_SCANCODE_MINUS:        return 0xBD;
+        case SDL_SCANCODE_EQUALS:       return 0xBB;
+        case SDL_SCANCODE_LEFTBRACKET:  return 0xDB;
+        case SDL_SCANCODE_RIGHTBRACKET: return 0xDD;
+        case SDL_SCANCODE_BACKSLASH:    return 0xDC;
+        case SDL_SCANCODE_SEMICOLON:    return 0xBA;
+        case SDL_SCANCODE_APOSTROPHE:   return 0xDE;
+        case SDL_SCANCODE_COMMA:        return 0xBC;
+        case SDL_SCANCODE_PERIOD:       return 0xBE;
+        case SDL_SCANCODE_SLASH:        return 0xBF;
+        default:                        return 0;
+    }
+}
+
+static void ui32_update_mod_vk(uint8_t vk, int down) {
+    g_vk_down[vk] = down ? 1 : 0;
+    if (vk == 0xA0 || vk == 0xA1) g_vk_down[0x10] = (g_vk_down[0xA0] || g_vk_down[0xA1]) ? 1 : 0;
+    else if (vk == 0xA2 || vk == 0xA3) g_vk_down[0x11] = (g_vk_down[0xA2] || g_vk_down[0xA3]) ? 1 : 0;
+    else if (vk == 0xA4 || vk == 0xA5) g_vk_down[0x12] = (g_vk_down[0xA4] || g_vk_down[0xA5]) ? 1 : 0;
+    if (down && vk == 0x14) g_vk_toggle[0x14] ^= 1U;
+}
+
 static void ui32_pump_sdl(void) {
     if (win32_ui32_is_headless()) return;
     SDL_Event ev;
@@ -270,6 +384,90 @@ static void ui32_pump_sdl(void) {
         if (ev.type == SDL_QUIT) {
             msgq_push(g_active_hwnd, WM_CLOSE, 0, 0);
             g_quit_posted = 1;
+        } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
+            int down = (ev.type == SDL_KEYDOWN);
+            uint8_t vk = sdl_scancode_to_vk(ev.key.keysym.scancode);
+            if (vk) {
+                ui32_update_mod_vk(vk, down);
+                uint32_t msg = (vk == 0xA4 || vk == 0xA5 || vk == 0x12)
+                               ? (down ? WM_SYSKEYDOWN : WM_SYSKEYUP)
+                               : (down ? WM_KEYDOWN : WM_KEYUP);
+                uint32_t lp = 1U | ((uint32_t)(ev.key.keysym.scancode & 0xFF) << 16);
+                if (!down) lp |= 0xC0000000U;
+                else if (ev.key.repeat) lp |= 0x40000000U;
+                msgq_push(g_active_hwnd, msg, vk, lp);
+            }
+        } else if (ev.type == SDL_TEXTINPUT) {
+            const uint8_t *s = (const uint8_t *)ev.text.text;
+            while (*s) {
+                uint8_t b0 = *s++;
+                uint32_t cp = b0;
+                if ((b0 & 0xE0U) == 0xC0U && (s[0] & 0xC0U) == 0x80U) {
+                    cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(*s++ & 0x3FU);
+                } else if ((b0 & 0xF0U) == 0xE0U && (s[0] & 0xC0U) == 0x80U && (s[1] & 0xC0U) == 0x80U) {
+                    cp = ((uint32_t)(b0 & 0x0FU) << 12) | ((uint32_t)(s[0] & 0x3FU) << 6) | (uint32_t)(s[1] & 0x3FU);
+                    s += 2;
+                } else if ((b0 & 0xF8U) == 0xF0U && s[0] && s[1] && s[2]) {
+                    s += 3;
+                    continue;
+                }
+                if (cp <= 0xFFFFU) msgq_push(g_active_hwnd, WM_CHAR, cp, 1U);
+            }
+        } else if (ev.type == SDL_MOUSEMOTION) {
+            g_mouse_x = ev.motion.x;
+            g_mouse_y = ev.motion.y;
+            uint32_t lp = ((uint32_t)g_mouse_x & 0xFFFFU) | (((uint32_t)g_mouse_y & 0xFFFFU) << 16);
+            msgq_push(g_active_hwnd, WM_MOUSEMOVE, g_mouse_btns, lp);
+            if (g_raw_mouse_enabled && (ev.motion.xrel || ev.motion.yrel)) {
+                uint32_t h = raw_push_mouse(ev.motion.xrel, ev.motion.yrel, 0, 0);
+                msgq_push(g_active_hwnd, WM_INPUT, 0, h);
+            }
+        } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
+            int down = (ev.type == SDL_MOUSEBUTTONDOWN);
+            g_mouse_x = ev.button.x;
+            g_mouse_y = ev.button.y;
+            uint32_t msg = 0, mk = 0;
+            uint8_t vk = 0;
+            uint16_t ri = 0;
+            if (ev.button.button == SDL_BUTTON_LEFT) {
+                msg = down ? WM_LBUTTONDOWN : WM_LBUTTONUP; mk = 0x0001U; vk = 0x01; ri = down ? 0x0001U : 0x0002U;
+            } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                msg = down ? WM_RBUTTONDOWN : WM_RBUTTONUP; mk = 0x0002U; vk = 0x02; ri = down ? 0x0004U : 0x0008U;
+            } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
+                msg = down ? WM_MBUTTONDOWN : WM_MBUTTONUP; mk = 0x0010U; vk = 0x04; ri = down ? 0x0010U : 0x0020U;
+            }
+            if (msg) {
+                if (down) g_mouse_btns |= mk; else g_mouse_btns &= ~mk;
+                g_vk_down[vk] = down ? 1 : 0;
+                uint32_t lp = ((uint32_t)g_mouse_x & 0xFFFFU) | (((uint32_t)g_mouse_y & 0xFFFFU) << 16);
+                msgq_push(g_active_hwnd, msg, g_mouse_btns, lp);
+                if (g_raw_mouse_enabled) {
+                    uint32_t h = raw_push_mouse(0, 0, ri, 0);
+                    msgq_push(g_active_hwnd, WM_INPUT, 0, h);
+                }
+            }
+        } else if (ev.type == SDL_MOUSEWHEEL) {
+            int32_t delta = ev.wheel.y * 120;
+            uint32_t wp = ((uint32_t)(uint16_t)(int16_t)delta << 16) | (g_mouse_btns & 0xFFFFU);
+            Win32Wnd *aw = wnd_from_hwnd(g_active_hwnd);
+            int32_t sx = g_mouse_x + (aw ? aw->x : 0);
+            int32_t sy = g_mouse_y + (aw ? aw->y : 0);
+            uint32_t lp = ((uint32_t)sx & 0xFFFFU) | (((uint32_t)sy & 0xFFFFU) << 16);
+            msgq_push(g_active_hwnd, WM_MOUSEWHEEL, wp, lp);
+            if (g_raw_mouse_enabled) {
+                uint32_t h = raw_push_mouse(0, 0, 0x0400U /* RI_MOUSE_WHEEL */, (uint16_t)(int16_t)delta);
+                msgq_push(g_active_hwnd, WM_INPUT, 0, h);
+            }
+        } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+            Win32Wnd *aw = wnd_from_hwnd(g_active_hwnd);
+            int nw = ev.window.data1, nh = ev.window.data2;
+            if (aw && nw > 0 && nh > 0) {
+                aw->w = nw;
+                aw->h = nh;
+                wnd_ensure_fb(aw, nw, nh);
+                uint32_t lp = ((uint32_t)nw & 0xFFFFU) | (((uint32_t)nh & 0xFFFFU) << 16);
+                msgq_push(aw->hwnd, WM_SIZE, 0U, lp);
+            }
         }
     }
 }
@@ -985,7 +1183,8 @@ static void g32_CreateDIBSection(CPU64 *c, void *ud) {
     Gdi32Obj *o = gdi_from_handle(hobj);
     if (o) {
         o->w = w; o->h = h;
-        o->guest_bits = rt_alloc32((size_t)w * (size_t)h * 4U);
+        o->guest_bytes = (size_t)w * (size_t)h * 4U;
+        o->guest_bits = dib_alloc_bits(o->guest_bytes);
         if (ppv) W32(ppv, o->guest_bits);
     }
     c->rax = hobj;
@@ -1034,7 +1233,11 @@ static void g32_SelectObject(CPU64 *c, void *ud) {
 static void g32_DeleteObject(CPU64 *c, void *ud) {
     (void)ud;
     Gdi32Obj *o = gdi_from_handle(x86_arg(c, 0)); stdcall_clean(c, 1);
-    if (o) { free(o->pixels); memset(o, 0, sizeof(*o)); }
+    if (o) {
+        free(o->pixels);
+        if (o->guest_bits) dib_free_bits(o->guest_bits, o->guest_bytes);
+        memset(o, 0, sizeof(*o));
+    }
     c->rax = o ? 1 : 0;
 }
 static void g32_FillRect(CPU64 *c, void *ud) {
@@ -1241,12 +1444,152 @@ static void u32_GetSystemMetrics(CPU64 *c, void *ud) {
     int idx = (int)(int32_t)x86_arg(c, 0); stdcall_clean(c, 1);
     c->rax = (idx == 0) ? 1920U : ((idx == 1) ? 1080U : 0U);
 }
-static void u32_GetKeyState(CPU64 *c, void *ud)   { (void)ud; stdcall_clean(c, 1); c->rax = 0; }
+static void u32_GetKeyState(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t vk = x86_arg(c, 0) & 0xFFU; stdcall_clean(c, 1);
+    uint16_t st = (g_vk_down[vk] ? 0x8000U : 0U) | (g_vk_toggle[vk] ? 0x0001U : 0U);
+    c->rax = (uint32_t)(int32_t)(int16_t)st;
+}
 static void u32_GetCursorPos(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t pt = x86_arg(c, 0); stdcall_clean(c, 1);
-    if (pt) { W32(pt, 0); W32(pt + 4, 0); }
+    Win32Wnd *w = wnd_from_hwnd(g_active_hwnd);
+    if (pt) {
+        W32(pt + 0, (uint32_t)(g_mouse_x + (w ? w->x : 0)));
+        W32(pt + 4, (uint32_t)(g_mouse_y + (w ? w->y : 0)));
+    }
     c->rax = 1;
+}
+static void u32_SetCursorPos(CPU64 *c, void *ud) {
+    (void)ud;
+    int32_t sx = (int32_t)x86_arg(c, 0), sy = (int32_t)x86_arg(c, 1); stdcall_clean(c, 2);
+    Win32Wnd *w = wnd_from_hwnd(g_active_hwnd);
+    int32_t cx = sx - (w ? w->x : 0);
+    int32_t cy = sy - (w ? w->y : 0);
+    g_mouse_x = cx;
+    g_mouse_y = cy;
+    if (w && w->sdl_win && !win32_ui32_is_headless()) SDL_WarpMouseInWindow(w->sdl_win, cx, cy);
+    c->rax = 1;
+}
+static void u32_ScreenToClient(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t hwnd = x86_arg(c, 0), pt = x86_arg(c, 1); stdcall_clean(c, 2);
+    Win32Wnd *w = wnd_from_hwnd(hwnd);
+    if (!pt) { c->rax = 0; return; }
+    int32_t x = (int32_t)R32(pt + 0) - (w ? w->x : 0);
+    int32_t y = (int32_t)R32(pt + 4) - (w ? w->y : 0);
+    W32(pt + 0, (uint32_t)x);
+    W32(pt + 4, (uint32_t)y);
+    c->rax = 1;
+}
+static void u32_ClientToScreen(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t hwnd = x86_arg(c, 0), pt = x86_arg(c, 1); stdcall_clean(c, 2);
+    Win32Wnd *w = wnd_from_hwnd(hwnd);
+    if (!pt) { c->rax = 0; return; }
+    int32_t x = (int32_t)R32(pt + 0) + (w ? w->x : 0);
+    int32_t y = (int32_t)R32(pt + 4) + (w ? w->y : 0);
+    W32(pt + 0, (uint32_t)x);
+    W32(pt + 4, (uint32_t)y);
+    c->rax = 1;
+}
+static void u32_ShowCursor(CPU64 *c, void *ud) {
+    (void)ud;
+    int32_t show = (int32_t)x86_arg(c, 0); stdcall_clean(c, 1);
+    if (show) g_cursor_cnt++;
+    else g_cursor_cnt--;
+    if (!win32_ui32_is_headless()) SDL_ShowCursor(g_cursor_cnt >= 0 ? SDL_ENABLE : SDL_DISABLE);
+    c->rax = (uint32_t)g_cursor_cnt;
+}
+static void u32_ClipCursor(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t rc = x86_arg(c, 0); stdcall_clean(c, 1);
+    if (rc) {
+        g_clip_l = (int32_t)R32(rc + 0); g_clip_t = (int32_t)R32(rc + 4);
+        g_clip_r = (int32_t)R32(rc + 8); g_clip_b = (int32_t)R32(rc + 12);
+        g_clip_active = 1;
+    } else {
+        g_clip_active = 0;
+    }
+    c->rax = 1;
+}
+static void u32_GetClipCursor(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t rc = x86_arg(c, 0); stdcall_clean(c, 1);
+    if (!rc) { c->rax = 0; return; }
+    W32(rc + 0, (uint32_t)(g_clip_active ? g_clip_l : 0));
+    W32(rc + 4, (uint32_t)(g_clip_active ? g_clip_t : 0));
+    W32(rc + 8, (uint32_t)(g_clip_active ? g_clip_r : 1920));
+    W32(rc + 12, (uint32_t)(g_clip_active ? g_clip_b : 1080));
+    c->rax = 1;
+}
+static void u32_RegisterRawInputDevices(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t devs = x86_arg(c, 0), cnt = x86_arg(c, 1), cbsz = x86_arg(c, 2);
+    stdcall_clean(c, 3);
+    if (devs && cnt > 0 && cbsz >= 12U) {
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t d = devs + i * cbsz;
+            uint16_t page = R16(d + 0), usage = R16(d + 2);
+            uint32_t flags = R32(d + 4);
+            if (page == 1U && usage == 2U) g_raw_mouse_enabled = (flags & 1U /* RIDEV_REMOVE */) ? 0 : 1;
+        }
+    }
+    c->rax = 1;
+}
+static void u32_GetRawInputData(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t hraw = x86_arg(c, 0), cmd = x86_arg(c, 1), pdata = x86_arg(c, 2), pcb = x86_arg(c, 3);
+    stdcall_clean(c, 5);
+    uint32_t need = (cmd == 0x10000005U /* RID_HEADER */) ? 16U : 40U;
+    if (!pcb) { c->rax = 0xFFFFFFFFU; return; }
+    if (!pdata) { W32(pcb, need); c->rax = 0U; return; }
+    if (R32(pcb) < need) { W32(pcb, need); c->rax = 0xFFFFFFFFU; return; }
+    memset(RT_PTR(pdata), 0, need);
+    W32(pdata + 0, 0U /* RIM_TYPEMOUSE */);
+    W32(pdata + 4, 40U);
+    W32(pdata + 8, 1U);
+    if (need == 40U && hraw >= RAW_H_BASE && hraw < RAW_H_BASE + 0x01000000U) {
+        const RawMouseEv *ev = &g_raw_q[(hraw - RAW_H_BASE) % RAW_Q_SIZE];
+        W16(pdata + 16 + 4, ev->btn_flags);
+        W16(pdata + 16 + 6, ev->btn_data);
+        W32(pdata + 16 + 12, (uint32_t)ev->dx);
+        W32(pdata + 16 + 16, (uint32_t)ev->dy);
+    }
+    W32(pcb, need);
+    c->rax = need;
+}
+static void u32_MsgWaitForMultipleObjects(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t cnt = x86_arg(c, 0), handles = x86_arg(c, 1), wait_all = x86_arg(c, 2), ms = x86_arg(c, 3);
+    stdcall_clean(c, 5);
+    ui32_pump_sdl();
+    if (g_msg_head != g_msg_tail) { c->rax = cnt; return; }
+    if (ms == 0U) {
+        c->rax = (cnt > 0 && handles) ? w32_wait_multi_impl(cnt, handles, wait_all, 0U) : 0x102U;
+        return;
+    }
+    struct timeval tv0, tv1;
+    gettimeofday(&tv0, NULL);
+    for (;;) {
+        uint32_t slice = 5U;
+        if (ms != 0xFFFFFFFFU) {
+            gettimeofday(&tv1, NULL);
+            uint64_t elapsed = (uint64_t)(tv1.tv_sec - tv0.tv_sec) * 1000ULL +
+                               (uint64_t)(tv1.tv_usec - tv0.tv_usec) / 1000ULL;
+            if (elapsed >= ms) { c->rax = 0x102U /* WAIT_TIMEOUT */; return; }
+            uint32_t rem = (uint32_t)(ms - elapsed);
+            if (rem < slice) slice = rem;
+        }
+        if (cnt > 0 && handles) {
+            uint32_t r = w32_wait_multi_impl(cnt, handles, wait_all, slice);
+            if (r != 0x102U) { c->rax = r; return; }
+        } else {
+            usleep(slice * 1000U);
+        }
+        ui32_pump_sdl();
+        if (g_msg_head != g_msg_tail || g_quit_posted) { c->rax = cnt; return; }
+    }
 }
 static void u32_ret1_0(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
 static void u32_ret1_1(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 1; }
@@ -1651,16 +1994,18 @@ static const Shim32Entry k_win32_ui32_shims[] = {
     {"GetDesktopWindow", u32_GetActiveWnd}, {"GetShellWindow", u32_GetActiveWnd},
     {"GetFocus", u32_GetActiveWnd}, {"SetActiveWindow", u32_SetActiveWindow},
     {"GetGUIThreadInfo", u32_ret0_2}, {"IsWindowEnabled", u32_ret1_1},
-    {"MsgWaitForMultipleObjects", u32_ret0_5}, {"WindowFromPoint", u32_WindowFromPoint},
+    {"MsgWaitForMultipleObjects", u32_MsgWaitForMultipleObjects}, {"WindowFromPoint", u32_WindowFromPoint},
     {"GetSystemMetrics", u32_GetSystemMetrics},
     {"GetKeyState", u32_GetKeyState}, {"GetAsyncKeyState", u32_GetKeyState},
-    {"GetCursorPos", u32_GetCursorPos}, {"SetCursorPos", u32_ret1_2},
-    {"ScreenToClient", u32_ret1_2}, {"ClientToScreen", u32_ret1_2},
+    {"GetCursorPos", u32_GetCursorPos}, {"SetCursorPos", u32_SetCursorPos},
+    {"ScreenToClient", u32_ScreenToClient}, {"ClientToScreen", u32_ClientToScreen},
+    {"ClipCursor", u32_ClipCursor}, {"GetClipCursor", u32_GetClipCursor},
+    {"RegisterRawInputDevices", u32_RegisterRawInputDevices}, {"GetRawInputData", u32_GetRawInputData},
     {"SetTimer", u32_ret1_4}, {"KillTimer", u32_ret1_2},
     {"LoadCursorA", u32_ret1_2}, {"LoadCursorW", u32_ret1_2},
     {"LoadIconA", u32_ret1_2}, {"LoadIconW", u32_ret1_2},
     {"LoadImageA", u32_ret1_6}, {"LoadImageW", u32_ret1_6},
-    {"SetCursor", u32_ret1_1}, {"ShowCursor", u32_ret1_1},
+    {"SetCursor", u32_ret1_1}, {"ShowCursor", u32_ShowCursor},
     {"SetCapture", u32_ret1_1}, {"ReleaseCapture", u32_ret1_0},
     {"GetForegroundWindow", u32_GetActiveWnd}, {"GetActiveWindow", u32_GetActiveWnd},
     {"SetFocus", u32_ret1_1}, {"SetForegroundWindow", u32_ret1_1},

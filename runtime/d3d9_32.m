@@ -4,6 +4,7 @@
 #include "runtime32_common.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,6 +69,7 @@ typedef struct {
     uint32_t fvf;
     uint32_t fmt;
     uint32_t guest_va;
+    size_t   guest_cap;
 } D3D9Buf;
 
 typedef struct {
@@ -77,23 +79,30 @@ typedef struct {
     uint32_t                fmt;
     uint32_t                usage;
     uint32_t                guest_va;
+    size_t                  guest_cap;
     uint32_t                mip_scratch_va;
+    uint8_t                 is_rt_only;
+    uint8_t                 tex_obj_alive;
     __strong id<MTLTexture> mtl_tex;
     uint32_t                surf_obj;
 } D3D9Tex;
 
 typedef struct {
-    int      used;
-    int      w, h;
-    uint32_t tex_id;     /* 0 = backbuffer */
-    uint32_t level;
-    uint32_t guest_va;
+    int                     used;
+    int                     w, h;
+    uint32_t                fmt;
+    uint32_t                tex_id;     /* 0 = backbuffer / standalone DS / offscreen */
+    uint32_t                level;
+    uint32_t                guest_va;
+    size_t                  guest_cap;
+    __strong id<MTLTexture> ds_tex;
 } D3D9Surf;
 
 typedef struct {
     int                      used;
     int                      is_ps;
     int                      mrt_count;
+    int                      compile_failed;
     __strong id<MTLFunction> mtl_fn;
 } D3D9Shader;
 
@@ -120,8 +129,11 @@ typedef struct {
     uint32_t                     stream_vb[D3D9_MAX_STREAMS];
     uint32_t                     stream_off[D3D9_MAX_STREAMS];
     uint32_t                     stream_stride[D3D9_MAX_STREAMS];
+    uint32_t                     stream_freq[D3D9_MAX_STREAMS];
     uint32_t                     index_buf;
     uint32_t                     bound_tex[D3D9_MAX_STAGES];
+    uint32_t                     samp_states[D3D9_MAX_STAGES][16];
+    uint8_t                      samp_dirty[D3D9_MAX_STAGES];
     uint32_t                     rt_surf[D3D9_MAX_MRTS]; /* surf_id, 0 = backbuffer for [0], none for [1..3] */
     uint32_t                     bound_vs;
     uint32_t                     bound_ps;
@@ -143,6 +155,7 @@ typedef struct {
     uint32_t                     backbuf_surf_obj;
     uint32_t                     ds_surf_obj;
     uint32_t                     bound_ds_surf_obj;
+    int                          ds_explicit_null;
     uint32_t                    *readback_buf;
     __strong id<MTLDevice>              mtl_dev;
     __strong id<MTLCommandQueue>        mtl_q;
@@ -152,11 +165,13 @@ typedef struct {
     __strong id<MTLDepthStencilState>   mtl_dss_off;
     __strong id<MTLDepthStencilState>   mtl_dss_on;
     __strong id<MTLDepthStencilState>   mtl_dss_ro;
+    __strong id<MTLDepthStencilState>   mtl_dss_cache[2][2][9];
     __strong id<MTLFunction>            mtl_default_vs;
     __strong id<MTLFunction>            mtl_default_fs;
     __strong id<MTLRenderPipelineState> mtl_pso;
     __strong id<MTLRenderPipelineState> mtl_pso_blend;
     __strong id<MTLSamplerState>        mtl_samp;
+    __strong id<MTLSamplerState>        mtl_samps[D3D9_MAX_STAGES];
 } D3D9State;
 
 static D3D9State    g_d3d9;
@@ -241,16 +256,60 @@ static void mat4_mul(float *out, const float *a, const float *b) {
     memcpy(out, r, sizeof(r));
 }
 
+typedef struct { uint32_t va; size_t cap; } D9GuestFree;
+#define D9_GUEST_FREE_MAX 512
+static D9GuestFree g_d9_guest_free[D9_GUEST_FREE_MAX];
+static int         g_d9_guest_free_cnt = 0;
+
+static uint32_t d9_alloc_guest(size_t sz, size_t *out_cap) {
+    if (sz == 0) sz = 16;
+    for (int i = 0; i < g_d9_guest_free_cnt; i++) {
+        if (g_d9_guest_free[i].cap >= sz && g_d9_guest_free[i].cap <= sz * 4U + 4096U) {
+            uint32_t va = g_d9_guest_free[i].va;
+            if (out_cap) *out_cap = g_d9_guest_free[i].cap;
+            g_d9_guest_free[i] = g_d9_guest_free[--g_d9_guest_free_cnt];
+            memset(RT_PTR(va), 0, sz);
+            return va;
+        }
+    }
+    uint32_t va = rt_alloc32(sz);
+    if (out_cap) *out_cap = va ? sz : 0;
+    return va;
+}
+static void d9_free_guest(uint32_t va, size_t cap) {
+    if (!va || !cap) return;
+    if (g_d9_guest_free_cnt < D9_GUEST_FREE_MAX) {
+        g_d9_guest_free[g_d9_guest_free_cnt++] = (D9GuestFree){ va, cap };
+    }
+}
+
+static int d9_fmt_is_depth(uint32_t fmt) {
+    return fmt == 71U /* D32 */ || fmt == 75U /* D24S8 */ || fmt == 77U /* D24X8 */ ||
+           fmt == 80U /* D16 */ || fmt == 0x5A544E49U /* INTZ */;
+}
 static MTLPixelFormat d9_fmt_to_mtl(uint32_t fmt) {
     switch (fmt) {
-        case 0x31545844U: return MTLPixelFormatBC1_RGBA; /* DXT1 */
-        case 0x33545844U: return MTLPixelFormatBC2_RGBA; /* DXT3 */
-        case 0x35545844U: return MTLPixelFormatBC3_RGBA; /* DXT5 */
-        case 28U:         return MTLPixelFormatA8Unorm;  /* D3DFMT_A8 */
-        case 32U:         return MTLPixelFormatRGBA8Unorm; /* D3DFMT_A8B8G8R8 */
-        case 113U:        return MTLPixelFormatRGBA16Float; /* A16B16G16R16F */
-        case 114U:        return MTLPixelFormatR32Float;    /* R32F */
-        case 116U:        return MTLPixelFormatRGBA32Float; /* A32B32G32R32F */
+        case 0x31545844U: return MTLPixelFormatBC1_RGBA;        /* DXT1 */
+        case 0x33545844U: return MTLPixelFormatBC2_RGBA;        /* DXT3 */
+        case 0x35545844U: return MTLPixelFormatBC3_RGBA;        /* DXT5 */
+        case 0x31495441U: return MTLPixelFormatBC4_RUnorm;      /* ATI1 */
+        case 0x32495441U: return MTLPixelFormatBC5_RGUnorm;     /* ATI2 */
+        case 28U:         return MTLPixelFormatA8Unorm;         /* D3DFMT_A8 */
+        case 31U:         return MTLPixelFormatRGB10A2Unorm;    /* A2B10G10R10 */
+        case 32U:         return MTLPixelFormatRGBA8Unorm;      /* D3DFMT_A8B8G8R8 */
+        case 34U:         return MTLPixelFormatRG16Unorm;       /* G16R16 */
+        case 35U:         return MTLPixelFormatBGR10A2Unorm;    /* A2R10G10B10 */
+        case 71U:         return MTLPixelFormatDepth32Float;    /* D32 */
+        case 75U:         return MTLPixelFormatDepth32Float_Stencil8; /* D24S8 */
+        case 77U:         return MTLPixelFormatDepth32Float_Stencil8; /* D24X8 */
+        case 80U:         return MTLPixelFormatDepth16Unorm;    /* D16 */
+        case 0x5A544E49U: return MTLPixelFormatDepth32Float_Stencil8; /* INTZ */
+        case 111U:        return MTLPixelFormatR16Float;        /* R16F */
+        case 112U:        return MTLPixelFormatRG16Float;       /* G16R16F */
+        case 113U:        return MTLPixelFormatRGBA16Float;     /* A16B16G16R16F */
+        case 114U:        return MTLPixelFormatR32Float;        /* R32F */
+        case 115U:        return MTLPixelFormatRG32Float;       /* G32R32F */
+        case 116U:        return MTLPixelFormatRGBA32Float;     /* A32B32G32R32F */
         default:          return MTLPixelFormatBGRA8Unorm;
     }
 }
@@ -263,7 +322,7 @@ static size_t d9_row_pitch(uint32_t fmt, int w) {
     if (fmt == 0x31545844U || fmt == 0x31495441U) return (size_t)((w + 3) / 4) * 8U;
     if (fmt == 0x33545844U || fmt == 0x35545844U || fmt == 0x32495441U) return (size_t)((w + 3) / 4) * 16U;
     if (fmt == 20U) return (size_t)w * 3U; /* R8G8B8 */
-    if (fmt == 23U || fmt == 25U || fmt == 26U || fmt == 51U || fmt == 60U) return (size_t)w * 2U; /* 16-bit */
+    if (fmt == 23U || fmt == 25U || fmt == 26U || fmt == 51U || fmt == 60U || fmt == 80U || fmt == 111U) return (size_t)w * 2U; /* 16-bit */
     if (fmt == 28U || fmt == 50U) return (size_t)w; /* A8 / L8 */
     if (fmt == 36U || fmt == 110U || fmt == 113U || fmt == 115U) return (size_t)w * 8U; /* 64-bit */
     if (fmt == 116U) return (size_t)w * 16U; /* 128-bit */
@@ -313,7 +372,8 @@ static void d3d9_ensure_metal(int w, int h) {
                 pd.vertexFunction = g_d3d9.mtl_default_vs;
                 pd.fragmentFunction = g_d3d9.mtl_default_fs;
                 pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-                pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+                pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
                 g_d3d9.mtl_pso = [g_d3d9.mtl_dev newRenderPipelineStateWithDescriptor:pd error:&err];
                 pd.colorAttachments[0].blendingEnabled = YES;
                 pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -349,6 +409,18 @@ static void d3d9_ensure_metal(int w, int h) {
             g_d3d9.render_states[14 /* D3DRS_ZWRITEENABLE */] = 1U;
             g_d3d9.render_states[19 /* D3DRS_SRCBLEND */] = 5U;
             g_d3d9.render_states[20 /* D3DRS_DESTBLEND */] = 6U;
+            g_d3d9.render_states[23 /* D3DRS_ZFUNC */] = 4U; /* D3DCMP_LESSEQUAL */
+            for (int s = 0; s < D3D9_MAX_STAGES; s++) {
+                g_d3d9.samp_states[s][1] = 1U; /* ADDRESSU = WRAP */
+                g_d3d9.samp_states[s][2] = 1U; /* ADDRESSV = WRAP */
+                g_d3d9.samp_states[s][3] = 1U; /* ADDRESSW = WRAP */
+                g_d3d9.samp_states[s][5] = 2U; /* MAGFILTER = LINEAR */
+                g_d3d9.samp_states[s][6] = 2U; /* MINFILTER = LINEAR */
+                g_d3d9.samp_states[s][7] = 2U; /* MIPFILTER = LINEAR */
+                g_d3d9.samp_states[s][10] = 1U; /* MAXANISOTROPY */
+                g_d3d9.samp_dirty[s] = 1;
+            }
+            for (int st = 0; st < D3D9_MAX_STREAMS; st++) g_d3d9.stream_freq[st] = 1U;
         }
         if (!g_d3d9.mtl_rt || g_d3d9.w != w || g_d3d9.h != h) {
             g_d3d9.w = w;
@@ -360,7 +432,7 @@ static void d3d9_ensure_metal(int w, int h) {
             td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             td.storageMode = MTLStorageModeShared;
             g_d3d9.mtl_rt = [g_d3d9.mtl_dev newTextureWithDescriptor:td];
-            MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+            MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                           width:(NSUInteger)w
                                                                                          height:(NSUInteger)h
                                                                                       mipmapped:NO];
@@ -398,11 +470,79 @@ static void d9_unk_AddRef(CPU64 *c, void *ud) {
     if (self) W32(self + 12U, rc);
     c->rax = rc;
 }
+static void d9_reclaim_tex_if_unused(uint32_t tid) {
+    if (tid < 1U || tid >= D3D9_MAX_TEXS || !g_d3d9_texs[tid].used) return;
+    D3D9Tex *tx = &g_d3d9_texs[tid];
+    if (tx->tex_obj_alive) return;
+    for (int i = 1; i < D3D9_MAX_SURFS; i++) {
+        if (g_d3d9_surfs[i].used && g_d3d9_surfs[i].tex_id == tid) return;
+    }
+    for (int s = 0; s < D3D9_MAX_STAGES; s++) {
+        if (g_d3d9.bound_tex[s] == tid) g_d3d9.bound_tex[s] = 0U;
+    }
+    d9_free_guest(tx->guest_va, tx->guest_cap);
+    tx->mtl_tex = nil;
+    *tx = (D3D9Tex){0};
+}
 static void d9_unk_Release(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t self = x86_arg(c, 0); stdcall_clean(c, 1);
-    uint32_t rc = (self && R32(self + 12U) > 0U) ? (R32(self + 12U) - 1U) : 0U;
-    if (self) W32(self + 12U, rc);
+    if (!self) { c->rax = 0; return; }
+    uint32_t prev = R32(self + 12U);
+    uint32_t rc = (prev > 0U) ? (prev - 1U) : 0U;
+    W32(self + 12U, rc);
+    if (prev == 1U && self != g_d3d9_obj && self != g_dev9_obj && self != g_swap9_obj &&
+        self != g_d3d9.backbuf_surf_obj && self != g_d3d9.ds_surf_obj) {
+        uint32_t vt = R32(self + 0U);
+        uint32_t id = R32(self + 4U);
+        if (vt == g_vt_buf9 && id >= 1U && id < D3D9_MAX_BUFS && g_d3d9_bufs[id].used) {
+            for (int s = 0; s < D3D9_MAX_STREAMS; s++) {
+                if (g_d3d9.stream_vb[s] == id) g_d3d9.stream_vb[s] = 0U;
+            }
+            if (g_d3d9.index_buf == id) g_d3d9.index_buf = 0U;
+            d9_free_guest(g_d3d9_bufs[id].guest_va, g_d3d9_bufs[id].guest_cap);
+            memset(&g_d3d9_bufs[id], 0, sizeof(g_d3d9_bufs[id]));
+        } else if ((vt == g_vt_tex9 || vt == g_vt_cube9) && id >= 1U && id < D3D9_MAX_TEXS && g_d3d9_texs[id].used) {
+            for (int s = 0; s < D3D9_MAX_STAGES; s++) {
+                if (g_d3d9.bound_tex[s] == id) g_d3d9.bound_tex[s] = 0U;
+            }
+            g_d3d9_texs[id].tex_obj_alive = 0;
+            d9_reclaim_tex_if_unused(id);
+        } else if (vt == g_vt_surf9 && id >= 1U && id < D3D9_MAX_SURFS && g_d3d9_surfs[id].used) {
+            D3D9Surf *sf = &g_d3d9_surfs[id];
+            for (int m = 0; m < D3D9_MAX_MRTS; m++) {
+                if (g_d3d9.rt_surf[m] == id) g_d3d9.rt_surf[m] = 0U;
+            }
+            if (g_d3d9.bound_ds_surf_obj == self) {
+                g_d3d9.bound_ds_surf_obj = 0U;
+                g_d3d9.ds_explicit_null = 0;
+            }
+            uint32_t tid = sf->tex_id;
+            if (tid >= 1U && tid < D3D9_MAX_TEXS && g_d3d9_texs[tid].used && g_d3d9_texs[tid].surf_obj == self) {
+                g_d3d9_texs[tid].surf_obj = 0U;
+            }
+            d9_free_guest(sf->guest_va, sf->guest_cap);
+            sf->ds_tex = nil;
+            *sf = (D3D9Surf){0};
+            if (tid >= 1U && tid < D3D9_MAX_TEXS) d9_reclaim_tex_if_unused(tid);
+        } else if (vt == g_vt_shd9 && id >= 1U && id < D3D9_MAX_SHADERS && g_d3d9_shaders[id].used) {
+            int is_ps = g_d3d9_shaders[id].is_ps;
+            if (!is_ps && g_d3d9.bound_vs == id) g_d3d9.bound_vs = 0U;
+            if (is_ps && g_d3d9.bound_ps == id) g_d3d9.bound_ps = 0U;
+            for (int p = 0; p < D3D9_MAX_PSOS; p++) {
+                if (g_d3d9_psos[p].used &&
+                    ((!is_ps && g_d3d9_psos[p].vs_id == id) || (is_ps && g_d3d9_psos[p].ps_id == id))) {
+                    g_d3d9_psos[p].pso = nil;
+                    g_d3d9_psos[p].used = 0;
+                }
+            }
+            g_d3d9_shaders[id].mtl_fn = nil;
+            g_d3d9_shaders[id] = (D3D9Shader){0};
+        } else if (vt == g_vt_vdecl9 && id >= 1U && id < D3D9_MAX_VDECLS && g_d3d9_vdecls[id].used) {
+            if (g_d3d9.bound_vdecl == id) g_d3d9.bound_vdecl = 0U;
+            memset(&g_d3d9_vdecls[id], 0, sizeof(g_d3d9_vdecls[id]));
+        }
+    }
     c->rax = rc;
 }
 static void d9_ok_1(CPU64 *c, void *ud)  { (void)ud; stdcall_clean(c, 1); c->rax = 0; }
@@ -450,7 +590,7 @@ static int d9_calc_levels(int w, int h, uint32_t req) {
 static uint32_t d9_alloc_surf_lvl(int w, int h, uint32_t tex_id, uint32_t level) {
     for (int i = 1; i < D3D9_MAX_SURFS; i++) {
         if (!g_d3d9_surfs[i].used) {
-            memset(&g_d3d9_surfs[i], 0, sizeof(g_d3d9_surfs[i]));
+            g_d3d9_surfs[i] = (D3D9Surf){0};
             g_d3d9_surfs[i].used = 1;
             g_d3d9_surfs[i].w = w;
             g_d3d9_surfs[i].h = h;
@@ -470,7 +610,10 @@ static void d9s_GetDesc(CPU64 *c, void *ud) {
     uint32_t id = self ? R32(self + 4U) : 0;
     if (id >= 1U && id < D3D9_MAX_SURFS && g_d3d9_surfs[id].used && desc) {
         memset(RT_PTR(desc), 0, 32);
-        W32(desc + 0, 21U /* D3DFMT_A8R8G8B8 */);
+        uint32_t fmt = g_d3d9_surfs[id].fmt;
+        if (!fmt && g_d3d9_surfs[id].tex_id >= 1U && g_d3d9_surfs[id].tex_id < D3D9_MAX_TEXS)
+            fmt = g_d3d9_texs[g_d3d9_surfs[id].tex_id].fmt;
+        W32(desc + 0, fmt ? fmt : 21U /* D3DFMT_A8R8G8B8 */);
         W32(desc + 24, (uint32_t)g_d3d9_surfs[id].w);
         W32(desc + 28, (uint32_t)g_d3d9_surfs[id].h);
     }
@@ -484,9 +627,14 @@ static void d9_ensure_tex_mtl(D3D9Tex *tx) {
                                                                                       width:(NSUInteger)tx->w
                                                                                      height:(NSUInteger)tx->h
                                                                                   mipmapped:NO];
-        int can_rt = !d9_fmt_is_bc(tx->fmt) && pf != MTLPixelFormatA8Unorm;
-        td.usage = MTLTextureUsageShaderRead | (can_rt ? MTLTextureUsageRenderTarget : 0);
-        td.storageMode = MTLStorageModeShared;
+        if (d9_fmt_is_depth(tx->fmt)) {
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModePrivate;
+        } else {
+            int can_rt = !d9_fmt_is_bc(tx->fmt) && pf != MTLPixelFormatA8Unorm;
+            td.usage = MTLTextureUsageShaderRead | (can_rt ? MTLTextureUsageRenderTarget : 0);
+            td.storageMode = MTLStorageModeShared;
+        }
         tx->mtl_tex = [g_d3d9.mtl_dev newTextureWithDescriptor:td];
     }
 }
@@ -506,7 +654,8 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
             return;
         }
         size_t pitch = d9_row_pitch(tx->fmt, tx->w);
-        if (tx->mtl_tex && (tx->usage & 1U /* D3DUSAGE_RENDERTARGET */) && !d9_fmt_is_bc(tx->fmt)) {
+        if (tx->mtl_tex && (tx->usage & 1U /* D3DUSAGE_RENDERTARGET */) &&
+            !d9_fmt_is_bc(tx->fmt) && !d9_fmt_is_depth(tx->fmt)) {
             @autoreleasepool {
                 if (tx->fmt == 20U || tx->fmt == 50U || tx->fmt == 51U || tx->fmt == 23U || tx->fmt == 26U) {
                     size_t npix = (size_t)tx->w * (size_t)tx->h;
@@ -556,16 +705,17 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
         W32(lr + 0, (uint32_t)pitch);
         W32(lr + 4, ptr);
     } else {
-        if (!sf->guest_va) sf->guest_va = rt_alloc32((size_t)g_d3d9.w * (size_t)g_d3d9.h * 4U);
+        size_t sz = (size_t)g_d3d9.w * (size_t)g_d3d9.h * 4U;
+        if (!sf->guest_va) sf->guest_va = d9_alloc_guest(sz, &sf->guest_cap);
         d3d9_readback_rt();
-        if (g_d3d9.readback_buf) memcpy(RT_PTR(sf->guest_va), g_d3d9.readback_buf, (size_t)g_d3d9.w * (size_t)g_d3d9.h * 4U);
+        if (g_d3d9.readback_buf) memcpy(RT_PTR(sf->guest_va), g_d3d9.readback_buf, sz);
         W32(lr + 0, (uint32_t)g_d3d9.w * 4U);
         W32(lr + 4, sf->guest_va);
     }
     c->rax = 0;
 }
 static void d9_upload_tex(D3D9Tex *tx) {
-    if (!tx || !tx->used || !tx->guest_va || !g_d3d9.mtl_dev) return;
+    if (!tx || !tx->used || !tx->guest_va || !g_d3d9.mtl_dev || d9_fmt_is_depth(tx->fmt)) return;
     d9_ensure_tex_mtl(tx);
     @autoreleasepool {
         if (!tx->mtl_tex) return;
@@ -705,19 +855,83 @@ static void d9t_UnlockRect(CPU64 *c, void *ud) {
 }
 
 /* ---- IDirect3DDevice9 core rendering ---- */
+static void d9_put_f32(uint32_t va, float v) {
+    uint32_t b; memcpy(&b, &v, 4); W32(va, b);
+}
 static void d9_fill_caps(uint32_t caps_va) {
     if (!caps_va) return;
     memset(RT_PTR(caps_va), 0, 304);
-    W32(caps_va + 0, 1U /* D3DDEVTYPE_HAL */);
-    W32(caps_va + 88, 4096U /* MaxTextureWidth */);
-    W32(caps_va + 92, 4096U /* MaxTextureHeight */);
-    W32(caps_va + 148, 8U /* MaxSimultaneousTextures */);
-    W32(caps_va + 172, 1048576U /* MaxPrimitiveCount */);
-    W32(caps_va + 176, 1048576U /* MaxVertexIndex */);
-    W32(caps_va + 184, 8U /* MaxStreams */);
+    W32(caps_va + 0,   1U /* D3DDEVTYPE_HAL */);
+    W32(caps_va + 8,   0x00020000U /* D3DCAPS_READ_SCANLINE */);
+    W32(caps_va + 12,  0x60020000U /* CANAUTOGENMIPMAP|DYNAMICTEXTURES|FULLSCREENGAMMA */);
+    W32(caps_va + 16,  0x000003A0U /* Caps3 */);
+    W32(caps_va + 20,  0x8000000FU /* PresentationIntervals */);
+    W32(caps_va + 24,  1U /* D3DCURSORCAPS_COLOR */);
+    W32(caps_va + 28,  0x00199FF0U /* DevCaps: HWTRANSFORMANDLIGHT|PUREDEVICE|HWRASTERIZATION|... */);
+    W32(caps_va + 32,  0x001ECFF2U /* PrimitiveMiscCaps */);
+    W32(caps_va + 36,  0x06332191U /* RasterCaps: ZTEST|ANISOTROPY|DEPTHBIAS|SLOPESCALEDEPTHBIAS|FOG */);
+    W32(caps_va + 40,  0x000000FFU /* ZCmpCaps */);
+    W32(caps_va + 44,  0x00003FFFU /* SrcBlendCaps */);
+    W32(caps_va + 48,  0x00003FFFU /* DestBlendCaps */);
+    W32(caps_va + 52,  0x000000FFU /* AlphaCmpCaps */);
+    W32(caps_va + 56,  0x00084208U /* ShadeCaps */);
+    W32(caps_va + 60,  0x000169C5U /* TextureCaps */);
+    W32(caps_va + 64,  0x03030700U /* TextureFilterCaps */);
+    W32(caps_va + 68,  0x03030700U /* CubeTextureFilterCaps */);
+    W32(caps_va + 72,  0x03030700U /* VolumeTextureFilterCaps */);
+    W32(caps_va + 76,  0x0000003FU /* TextureAddressCaps */);
+    W32(caps_va + 80,  0x0000003FU /* VolumeTextureAddressCaps */);
+    W32(caps_va + 84,  0x0000001FU /* LineCaps */);
+    W32(caps_va + 88,  4096U /* MaxTextureWidth */);
+    W32(caps_va + 92,  4096U /* MaxTextureHeight */);
+    W32(caps_va + 96,  256U /* MaxVolumeExtent */);
+    W32(caps_va + 100, 8192U /* MaxTextureRepeat */);
+    W32(caps_va + 104, 8192U /* MaxTextureAspectRatio */);
+    W32(caps_va + 108, 16U /* MaxAnisotropy */);
+    d9_put_f32(caps_va + 112, 1e10f);
+    d9_put_f32(caps_va + 116, -1e8f);
+    d9_put_f32(caps_va + 120, -1e8f);
+    d9_put_f32(caps_va + 124, 1e8f);
+    d9_put_f32(caps_va + 128, 1e8f);
+    W32(caps_va + 136, 0x000001FFU /* StencilCaps */);
+    W32(caps_va + 140, 0x00100008U /* FVFCaps */);
+    W32(caps_va + 144, 0x00FFFFFFU /* TextureOpCaps */);
+    W32(caps_va + 148, 8U /* MaxTextureBlendStages */);
+    W32(caps_va + 152, 8U /* MaxSimultaneousTextures */);
+    W32(caps_va + 156, 0x0000017BU /* VertexProcessingCaps */);
+    W32(caps_va + 160, 8U /* MaxActiveLights */);
+    W32(caps_va + 164, 6U /* MaxUserClipPlanes */);
+    W32(caps_va + 168, 4U /* MaxVertexBlendMatrices */);
+    W32(caps_va + 172, 255U /* MaxVertexBlendMatrixIndex */);
+    d9_put_f32(caps_va + 176, 64.0f /* MaxPointSize */);
+    W32(caps_va + 180, 1048576U /* MaxPrimitiveCount */);
+    W32(caps_va + 184, 1048576U /* MaxVertexIndex */);
+    W32(caps_va + 188, 8U /* MaxStreams */);
+    W32(caps_va + 192, 255U /* MaxStreamStride */);
     W32(caps_va + 196, 0xFFFE0300U /* VS 3.0 */);
     W32(caps_va + 200, 256U /* MaxVertexShaderConst */);
     W32(caps_va + 204, 0xFFFF0300U /* PS 3.0 */);
+    d9_put_f32(caps_va + 208, 65504.0f /* PixelShader1xMaxValue */);
+    W32(caps_va + 212, 0x00000051U /* DevCaps2: STREAMOFFSET|CAN_STRETCHRECT_FROM_TEXTURES|VERTEXELEMENTSCANSHARESTREAMOFFSET */);
+    W32(caps_va + 236, 0x000003FFU /* DeclTypes */);
+    W32(caps_va + 240, 4U /* NumSimultaneousRTs */);
+    W32(caps_va + 244, 0x03000300U /* StretchRectFilterCaps */);
+    /* VS20Caps */
+    W32(caps_va + 248, 1U /* PREDICATION */);
+    W32(caps_va + 252, 24U /* DynamicFlowControlDepth */);
+    W32(caps_va + 256, 32U /* NumTemps */);
+    W32(caps_va + 260, 4U /* StaticFlowControlDepth */);
+    /* PS20Caps */
+    W32(caps_va + 264, 0x1FU /* ARBITRARYSWIZZLE|GRADIENTINSTRUCTIONS|PREDICATION|NODEPENDENTREADLIMIT|NOTEXINSTRUCTIONLIMIT */);
+    W32(caps_va + 268, 24U /* DynamicFlowControlDepth */);
+    W32(caps_va + 272, 32U /* NumTemps */);
+    W32(caps_va + 276, 4U /* StaticFlowControlDepth */);
+    W32(caps_va + 280, 512U /* NumInstructionSlots */);
+    W32(caps_va + 284, 0x03030700U /* VertexTextureFilterCaps */);
+    W32(caps_va + 288, 65535U /* MaxVShaderInstructionsExecuted */);
+    W32(caps_va + 292, 65535U /* MaxPShaderInstructionsExecuted */);
+    W32(caps_va + 296, 4096U /* MaxVertexShader30InstructionSlots */);
+    W32(caps_va + 300, 4096U /* MaxPixelShader30InstructionSlots */);
 }
 
 static void d9d_GetDirect3D(CPU64 *c, void *ud) {
@@ -746,6 +960,8 @@ static void d9d_Reset(CPU64 *c, void *ud) {
     uint32_t pp = x86_arg(c, 1); stdcall_clean(c, 2);
     int w = pp ? (int)R32(pp + 0) : g_d3d9.w;
     int h = pp ? (int)R32(pp + 4) : g_d3d9.h;
+    g_d3d9.bound_ds_surf_obj = 0U;
+    g_d3d9.ds_explicit_null = 0;
     if (w > 0 && h > 0) d3d9_ensure_metal(w, h);
     c->rax = 0;
 }
@@ -821,25 +1037,61 @@ static void d9d_GetRenderTarget(CPU64 *c, void *ud) {
     }
     c->rax = 0;
 }
+static id<MTLTexture> d9_get_ds_tex(void) {
+    if (g_d3d9.ds_explicit_null) return nil;
+    uint32_t obj = g_d3d9.bound_ds_surf_obj;
+    if (obj && obj != g_d3d9.ds_surf_obj) {
+        uint32_t sid = R32(obj + 4U);
+        if (sid >= 1U && sid < D3D9_MAX_SURFS && g_d3d9_surfs[sid].used) {
+            if (g_d3d9_surfs[sid].ds_tex) return g_d3d9_surfs[sid].ds_tex;
+            uint32_t tid = g_d3d9_surfs[sid].tex_id;
+            if (tid >= 1U && tid < D3D9_MAX_TEXS && g_d3d9_texs[tid].used && d9_fmt_is_depth(g_d3d9_texs[tid].fmt)) {
+                d9_ensure_tex_mtl(&g_d3d9_texs[tid]);
+                return g_d3d9_texs[tid].mtl_tex;
+            }
+        }
+    }
+    return g_d3d9.mtl_depth;
+}
 static void d9d_SetDepthStencilSurface(CPU64 *c, void *ud) {
     (void)ud;
-    g_d3d9.bound_ds_surf_obj = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t obj = x86_arg(c, 1); stdcall_clean(c, 2);
+    g_d3d9.bound_ds_surf_obj = obj;
+    g_d3d9.ds_explicit_null = (obj == 0U);
     c->rax = 0;
 }
 static void d9d_GetDepthStencilSurface(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t out = x86_arg(c, 1); stdcall_clean(c, 2);
     if (!g_d3d9.ds_surf_obj) g_d3d9.ds_surf_obj = d9_alloc_surf(g_d3d9.w, g_d3d9.h, 0);
-    if (!g_d3d9.bound_ds_surf_obj) g_d3d9.bound_ds_surf_obj = g_d3d9.ds_surf_obj;
-    if (out) W32(out, g_d3d9.bound_ds_surf_obj);
-    c->rax = 0;
+    if (!g_d3d9.bound_ds_surf_obj && !g_d3d9.ds_explicit_null) g_d3d9.bound_ds_surf_obj = g_d3d9.ds_surf_obj;
+    if (out) W32(out, g_d3d9.ds_explicit_null ? 0U : g_d3d9.bound_ds_surf_obj);
+    c->rax = g_d3d9.ds_explicit_null ? 0x8876086CU /* D3DERR_NOTFOUND */ : 0U;
 }
 static void d9d_CreateDepthStencilSurface(CPU64 *c, void *ud) {
     (void)ud;
     int w = (int)x86_arg(c, 1), h = (int)x86_arg(c, 2);
-    uint32_t out = x86_arg(c, 7); stdcall_clean(c, 9);
-    if (out) W32(out, d9_alloc_surf(w > 0 ? w : 1, h > 0 ? h : 1, 0));
-    c->rax = 0;
+    uint32_t fmt = x86_arg(c, 3), out = x86_arg(c, 7); stdcall_clean(c, 9);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    uint32_t obj = d9_alloc_surf(w, h, 0);
+    if (obj) {
+        uint32_t sid = R32(obj + 4U);
+        g_d3d9_surfs[sid].fmt = fmt ? fmt : 75U /* D3DFMT_D24S8 */;
+        if (g_d3d9.mtl_dev) {
+            @autoreleasepool {
+                MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                              width:(NSUInteger)w
+                                                                                             height:(NSUInteger)h
+                                                                                          mipmapped:NO];
+                zd.usage = MTLTextureUsageRenderTarget;
+                zd.storageMode = MTLStorageModePrivate;
+                g_d3d9_surfs[sid].ds_tex = [g_d3d9.mtl_dev newTextureWithDescriptor:zd];
+            }
+        }
+    }
+    if (out) W32(out, obj);
+    c->rax = obj ? 0U : 0x8007000EU;
 }
 static void d9d_CreateOffscreenPlainSurface(CPU64 *c, void *ud) {
     (void)ud;
@@ -946,7 +1198,8 @@ static void d9d_CreateCubeTexture(CPU64 *c, void *ud) {
             g_d3d9_texs[i].used = 1; g_d3d9_texs[i].w = edge; g_d3d9_texs[i].h = edge;
             g_d3d9_texs[i].levels = d9_calc_levels(edge, edge, levels);
             g_d3d9_texs[i].fmt = fmt ? fmt : 21U; g_d3d9_texs[i].usage = usage;
-            g_d3d9_texs[i].guest_va = rt_alloc32(d9_tex_bytes(g_d3d9_texs[i].fmt, edge, edge));
+            g_d3d9_texs[i].guest_va = d9_alloc_guest(d9_tex_bytes(g_d3d9_texs[i].fmt, edge, edge), &g_d3d9_texs[i].guest_cap);
+            g_d3d9_texs[i].is_rt_only = 0; g_d3d9_texs[i].tex_obj_alive = 1;
             g_d3d9_texs[i].mtl_tex = nil; g_d3d9_texs[i].surf_obj = 0;
             if (out) W32(out, com32_alloc_obj(g_vt_cube9, (uint32_t)i, 0xD904U));
             c->rax = 0; return;
@@ -968,7 +1221,8 @@ static void d9d_CreateVolumeTexture(CPU64 *c, void *ud) {
             g_d3d9_texs[i].used = 1; g_d3d9_texs[i].w = w; g_d3d9_texs[i].h = h;
             g_d3d9_texs[i].levels = d9_calc_levels(w, h, levels);
             g_d3d9_texs[i].fmt = fmt ? fmt : 21U; g_d3d9_texs[i].usage = usage;
-            g_d3d9_texs[i].guest_va = rt_alloc32(d9_tex_bytes(g_d3d9_texs[i].fmt, w, h) * (size_t)d);
+            g_d3d9_texs[i].guest_va = d9_alloc_guest(d9_tex_bytes(g_d3d9_texs[i].fmt, w, h) * (size_t)d, &g_d3d9_texs[i].guest_cap);
+            g_d3d9_texs[i].is_rt_only = 0; g_d3d9_texs[i].tex_obj_alive = 1;
             g_d3d9_texs[i].mtl_tex = nil; g_d3d9_texs[i].surf_obj = 0;
             if (out) W32(out, com32_alloc_obj(g_vt_tex9, (uint32_t)i, 0xD904U));
             c->rax = 0; return;
@@ -990,7 +1244,9 @@ static void d9d_CreateRenderTarget(CPU64 *c, void *ud) {
             g_d3d9_texs[i].w = w; g_d3d9_texs[i].h = h;
             g_d3d9_texs[i].fmt = fmt ? fmt : 21U;
             g_d3d9_texs[i].usage = 1U;
-            g_d3d9_texs[i].guest_va = rt_alloc32(d9_tex_bytes(g_d3d9_texs[i].fmt, w, h));
+            g_d3d9_texs[i].guest_va = d9_alloc_guest(d9_tex_bytes(g_d3d9_texs[i].fmt, w, h), &g_d3d9_texs[i].guest_cap);
+            g_d3d9_texs[i].is_rt_only = 1;
+            g_d3d9_texs[i].tex_obj_alive = 0;
             g_d3d9_texs[i].mtl_tex = nil;
             d9_ensure_tex_mtl(&g_d3d9_texs[i]);
             g_d3d9_texs[i].surf_obj = d9_alloc_surf(w, h, (uint32_t)i);
@@ -1016,11 +1272,15 @@ static void d9d_CreateTexture(CPU64 *c, void *ud) {
             g_d3d9_texs[i].levels = d9_calc_levels(w, h, levels);
             g_d3d9_texs[i].fmt = fmt ? fmt : 21U;
             g_d3d9_texs[i].usage = usage;
-            g_d3d9_texs[i].guest_va = rt_alloc32(d9_tex_bytes(g_d3d9_texs[i].fmt, w, h));
+            g_d3d9_texs[i].guest_va = d9_fmt_is_depth(g_d3d9_texs[i].fmt) ? 0U :
+                d9_alloc_guest(d9_tex_bytes(g_d3d9_texs[i].fmt, w, h), &g_d3d9_texs[i].guest_cap);
+            if (d9_fmt_is_depth(g_d3d9_texs[i].fmt)) g_d3d9_texs[i].guest_cap = 0U;
+            g_d3d9_texs[i].is_rt_only = 0;
+            g_d3d9_texs[i].tex_obj_alive = 1;
             g_d3d9_texs[i].mip_scratch_va = 0;
             g_d3d9_texs[i].mtl_tex = nil;
             g_d3d9_texs[i].surf_obj = 0;
-            if (usage & 1U) d9_ensure_tex_mtl(&g_d3d9_texs[i]);
+            if ((usage & 1U) || d9_fmt_is_depth(g_d3d9_texs[i].fmt)) d9_ensure_tex_mtl(&g_d3d9_texs[i]);
             if (out) W32(out, com32_alloc_obj(g_vt_tex9, (uint32_t)i, 0xD904U));
             c->rax = 0;
             return;
@@ -1036,7 +1296,7 @@ static void d9d_CreateBufferCommon(CPU64 *c, uint32_t len, uint32_t fvf, uint32_
             g_d3d9_bufs[i].size = len;
             g_d3d9_bufs[i].fvf = fvf;
             g_d3d9_bufs[i].fmt = fmt;
-            g_d3d9_bufs[i].guest_va = rt_alloc32(len);
+            g_d3d9_bufs[i].guest_va = d9_alloc_guest(len, &g_d3d9_bufs[i].guest_cap);
             if (out) W32(out, com32_alloc_obj(g_vt_buf9, (uint32_t)i, 0xD903U));
             c->rax = 0;
             return;
@@ -1058,13 +1318,14 @@ static void d9d_CreateIndexBuffer(CPU64 *c, void *ud) {
 }
 static void d9d_Clear(CPU64 *c, void *ud) {
     (void)ud;
-    uint32_t flags = x86_arg(c, 3), col = x86_arg(c, 4), z_bits = x86_arg(c, 5);
+    uint32_t flags = x86_arg(c, 3), col = x86_arg(c, 4), z_bits = x86_arg(c, 5), stencil = x86_arg(c, 6);
     stdcall_clean(c, 7);
     g_d3d9_clear_count++; g_d3d9_last_clear = col;
     float zval = 1.0f;
     memcpy(&zval, &z_bits, 4);
     id<MTLTexture> rt0 = d9_get_rt_tex(0);
-    if (g_d3d9.mtl_q && rt0 && (flags & 3U)) {
+    id<MTLTexture> ds = d9_get_ds_tex();
+    if (g_d3d9.mtl_q && (flags & 7U) && (rt0 || ds)) {
         double a = (double)((col >> 24) & 0xFFU) / 255.0;
         double r = (double)((col >> 16) & 0xFFU) / 255.0;
         double g = (double)((col >> 8) & 0xFFU) / 255.0;
@@ -1072,25 +1333,42 @@ static void d9d_Clear(CPU64 *c, void *ud) {
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [g_d3d9.mtl_q commandBuffer];
             MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-            for (int i = 0; i < D3D9_MAX_MRTS; i++) {
-                id<MTLTexture> rti = d9_get_rt_tex(i);
-                if (!rti) continue;
-                rp.colorAttachments[(NSUInteger)i].texture = rti;
-                rp.colorAttachments[(NSUInteger)i].loadAction = (flags & 1U) ? MTLLoadActionClear : MTLLoadActionLoad;
-                rp.colorAttachments[(NSUInteger)i].storeAction = MTLStoreActionStore;
-                rp.colorAttachments[(NSUInteger)i].clearColor = MTLClearColorMake(r, g, b, a);
+            int attached = 0;
+            if ((flags & 1U /* D3DCLEAR_TARGET */) && rt0) {
+                for (int i = 0; i < D3D9_MAX_MRTS; i++) {
+                    id<MTLTexture> rti = d9_get_rt_tex(i);
+                    if (!rti) continue;
+                    if (i > 0 && (rti.width != rt0.width || rti.height != rt0.height)) continue;
+                    rp.colorAttachments[(NSUInteger)i].texture = rti;
+                    rp.colorAttachments[(NSUInteger)i].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[(NSUInteger)i].storeAction = MTLStoreActionStore;
+                    rp.colorAttachments[(NSUInteger)i].clearColor = MTLClearColorMake(r, g, b, a);
+                }
+                attached = 1;
             }
-            if ((flags & 2U /* D3DCLEAR_ZBUFFER */) && g_d3d9.mtl_depth &&
-                g_d3d9.mtl_depth.width == rt0.width && g_d3d9.mtl_depth.height == rt0.height) {
-                rp.depthAttachment.texture = g_d3d9.mtl_depth;
-                rp.depthAttachment.loadAction = MTLLoadActionClear;
-                rp.depthAttachment.storeAction = MTLStoreActionStore;
-                rp.depthAttachment.clearDepth = (double)zval;
+            if ((flags & 6U /* ZBUFFER | STENCIL */) && ds &&
+                (!attached || (ds.width == rt0.width && ds.height == rt0.height))) {
+                if (flags & 2U /* D3DCLEAR_ZBUFFER */) {
+                    rp.depthAttachment.texture = ds;
+                    rp.depthAttachment.loadAction = MTLLoadActionClear;
+                    rp.depthAttachment.storeAction = MTLStoreActionStore;
+                    rp.depthAttachment.clearDepth = (double)zval;
+                    attached = 1;
+                }
+                if (flags & 4U /* D3DCLEAR_STENCIL */) {
+                    rp.stencilAttachment.texture = ds;
+                    rp.stencilAttachment.loadAction = MTLLoadActionClear;
+                    rp.stencilAttachment.storeAction = MTLStoreActionStore;
+                    rp.stencilAttachment.clearStencil = stencil & 0xFFU;
+                    attached = 1;
+                }
             }
-            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
+            if (attached) {
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
         }
     }
     c->rax = 0;
@@ -1242,6 +1520,52 @@ static void d9d_SetTexture(CPU64 *c, void *ud) {
     if (stage < D3D9_MAX_STAGES) g_d3d9.bound_tex[stage] = tex_obj ? R32(tex_obj + 4U) : 0U;
     c->rax = 0;
 }
+static MTLSamplerAddressMode d9_addr_to_mtl(uint32_t mode) {
+    switch (mode) {
+        case 2U: return MTLSamplerAddressModeMirrorRepeat;
+        case 3U: return MTLSamplerAddressModeClampToEdge;
+        case 4U: return MTLSamplerAddressModeClampToBorderColor;
+        case 5U: return MTLSamplerAddressModeMirrorClampToEdge;
+        default: return MTLSamplerAddressModeRepeat;
+    }
+}
+static id<MTLSamplerState> d9_get_sampler(int stage) {
+    if (stage < 0 || stage >= D3D9_MAX_STAGES || !g_d3d9.mtl_dev) return g_d3d9.mtl_samp;
+    if (!g_d3d9.mtl_samps[stage] || g_d3d9.samp_dirty[stage]) {
+        const uint32_t *st = g_d3d9.samp_states[stage];
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        sd.sAddressMode = d9_addr_to_mtl(st[1]);
+        sd.tAddressMode = d9_addr_to_mtl(st[2]);
+        sd.rAddressMode = d9_addr_to_mtl(st[3]);
+        sd.magFilter = (st[5] == 1U) ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
+        sd.minFilter = (st[6] == 1U) ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
+        sd.mipFilter = (st[7] == 0U) ? MTLSamplerMipFilterNotMipmapped :
+                       ((st[7] == 1U) ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear);
+        uint32_t aniso = st[10];
+        if (aniso < 1U) aniso = 1U;
+        if (aniso > 16U) aniso = 16U;
+        sd.maxAnisotropy = (NSUInteger)aniso;
+        sd.lodMinClamp = (float)st[9];
+        g_d3d9.mtl_samps[stage] = [g_d3d9.mtl_dev newSamplerStateWithDescriptor:sd];
+        g_d3d9.samp_dirty[stage] = 0;
+    }
+    return g_d3d9.mtl_samps[stage] ? g_d3d9.mtl_samps[stage] : g_d3d9.mtl_samp;
+}
+static void d9d_GetSamplerState(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t stage = x86_arg(c, 1), type = x86_arg(c, 2), out = x86_arg(c, 3); stdcall_clean(c, 4);
+    if (out) W32(out, (stage < D3D9_MAX_STAGES && type < 16U) ? g_d3d9.samp_states[stage][type] : 0U);
+    c->rax = 0;
+}
+static void d9d_SetSamplerState(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t stage = x86_arg(c, 1), type = x86_arg(c, 2), val = x86_arg(c, 3); stdcall_clean(c, 4);
+    if (stage < D3D9_MAX_STAGES && type < 16U && g_d3d9.samp_states[stage][type] != val) {
+        g_d3d9.samp_states[stage][type] = val;
+        g_d3d9.samp_dirty[stage] = 1;
+    }
+    c->rax = 0;
+}
 static void d9d_CreateVertexDeclaration(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t elems_va = x86_arg(c, 1), out = x86_arg(c, 2); stdcall_clean(c, 3);
@@ -1305,6 +1629,18 @@ static void d9d_SetStreamSource(CPU64 *c, void *ud) {
         g_d3d9.stream_off[stream] = off;
         g_d3d9.stream_stride[stream] = stride;
     }
+    c->rax = 0;
+}
+static void d9d_SetStreamSourceFreq(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t stream = x86_arg(c, 1), freq = x86_arg(c, 2); stdcall_clean(c, 3);
+    if (stream < D3D9_MAX_STREAMS) g_d3d9.stream_freq[stream] = freq ? freq : 1U;
+    c->rax = 0;
+}
+static void d9d_GetStreamSourceFreq(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t stream = x86_arg(c, 1), out = x86_arg(c, 2); stdcall_clean(c, 3);
+    if (out) W32(out, (stream < D3D9_MAX_STREAMS && g_d3d9.stream_freq[stream]) ? g_d3d9.stream_freq[stream] : 1U);
     c->rax = 0;
 }
 static void d9d_SetIndices(CPU64 *c, void *ud) {
@@ -1399,6 +1735,23 @@ static void d9_unpack_elem(const uint8_t *p, uint8_t type, float dst[4]) {
             dst[2] = (float)u[2] / 65535.0f; dst[3] = (float)u[3] / 65535.0f;
             break;
         }
+        case 13: { /* UDEC3 */
+            uint32_t v = 0; memcpy(&v, p, 4);
+            dst[0] = (float)(v & 0x3FFU);
+            dst[1] = (float)((v >> 10) & 0x3FFU);
+            dst[2] = (float)((v >> 20) & 0x3FFU);
+            break;
+        }
+        case 14: { /* DEC3N */
+            uint32_t v = 0; memcpy(&v, p, 4);
+            int32_t x = ((int32_t)((v & 0x3FFU) << 22)) >> 22;
+            int32_t y = ((int32_t)(((v >> 10) & 0x3FFU) << 22)) >> 22;
+            int32_t z = ((int32_t)(((v >> 20) & 0x3FFU) << 22)) >> 22;
+            dst[0] = (float)x / 511.0f;
+            dst[1] = (float)y / 511.0f;
+            dst[2] = (float)z / 511.0f;
+            break;
+        }
         case 15: { /* FLOAT16_2 */
             uint16_t h[2]; memcpy(h, p, 4);
             dst[0] = d9_half_to_float(h[0]); dst[1] = d9_half_to_float(h[1]);
@@ -1416,7 +1769,7 @@ static void d9_unpack_elem(const uint8_t *p, uint8_t type, float dst[4]) {
 
 static size_t d9_decl_type_size(uint8_t type) {
     switch (type) {
-        case 0: case 4: case 5: case 6: case 8: case 9: case 11: case 15: return 4;
+        case 0: case 4: case 5: case 6: case 8: case 9: case 11: case 13: case 14: case 15: return 4;
         case 1: case 7: case 10: case 12: case 16: return 8;
         case 2: return 12;
         case 3: return 16;
@@ -1424,7 +1777,7 @@ static size_t d9_decl_type_size(uint8_t type) {
     }
 }
 
-static void d9_unpack_vertex(const uint8_t *src0, size_t src0_avail, uint32_t vidx, uint32_t fvf, D3D9MtlVert *out) {
+static void d9_unpack_vertex(const uint8_t *src0, size_t src0_avail, uint32_t vidx, uint32_t inst_idx, uint32_t fvf, D3D9MtlVert *out) {
     memset(out, 0, sizeof(*out));
     out->color[0][0] = out->color[0][1] = out->color[0][2] = out->color[0][3] = 1.0f;
     out->color[1][0] = out->color[1][1] = out->color[1][2] = out->color[1][3] = 1.0f;
@@ -1445,8 +1798,14 @@ static void d9_unpack_vertex(const uint8_t *src0, size_t src0_avail, uint32_t vi
                 if (vbid >= 1U && vbid < D3D9_MAX_BUFS && g_d3d9_bufs[vbid].used && st > 0) {
                     uint32_t soff = g_d3d9.stream_off[e->stream];
                     uint32_t bsz = g_d3d9_bufs[vbid].size;
-                    if (soff <= bsz && (size_t)vidx <= (size_t)(bsz - soff) / st) {
-                        size_t off = (size_t)soff + (size_t)vidx * (size_t)st;
+                    uint32_t sf = g_d3d9.stream_freq[e->stream];
+                    uint32_t sidx = vidx;
+                    if (sf & 0x80000000U /* D3DSTREAMSOURCE_INSTANCEDATA */) {
+                        uint32_t div = sf & 0x3FFFFFFFU;
+                        sidx = inst_idx / (div ? div : 1U);
+                    }
+                    if (soff <= bsz && (size_t)sidx <= (size_t)(bsz - soff) / st) {
+                        size_t off = (size_t)soff + (size_t)sidx * (size_t)st;
                         if ((size_t)e->offset <= bsz - off && esz <= bsz - off - (size_t)e->offset)
                             sptr = (const uint8_t *)RT_PTR(g_d3d9_bufs[vbid].guest_va) + off;
                     }
@@ -1598,12 +1957,18 @@ static void d9_fmt_reg(char *buf, size_t cap, uint32_t tok, uint32_t rel_tok, in
             snprintf(tmp, sizeof(tmp), "oC%u", rnum & 3U);
             base = tmp;
             break;
+        case 9: /* D3DSPR_DEPTHOUT */
+            base = is_ps ? "oDepth" : "r[0]";
+            break;
         case 14: /* D3DSPR_CONSTBOOL */
             snprintf(tmp, sizeof(tmp), "float4(bc[%u] ? 1.0f : 0.0f)", rnum & 15U);
             base = tmp;
             break;
         case 15: /* D3DSPR_LOOP */
             base = "float4((float)aL)";
+            break;
+        case 17: /* D3DSPR_MISCTYPE: 0=vPos, 1=vFace */
+            base = is_ps ? ((rnum == 1U) ? "_vface" : "in.pos") : "float4(0.0f)";
             break;
         default: base = "r[0]"; break;
     }
@@ -1655,6 +2020,28 @@ static const char *d9_mask_swiz(uint32_t dst_tok) {
     return k_tbl[m];
 }
 
+static int d9_buf_append(char **buf, size_t *cap, size_t *pos, const char *fmt, ...) {
+    if (!buf || !*buf) return 0;
+    for (;;) {
+        va_list ap;
+        va_start(ap, fmt);
+        size_t avail = (*cap > *pos) ? (*cap - *pos) : 0;
+        int need = vsnprintf(*buf + *pos, avail, fmt, ap);
+        va_end(ap);
+        if (need < 0) return 0;
+        if ((size_t)need < avail) {
+            *pos += (size_t)need;
+            return 1;
+        }
+        size_t ncap = *cap * 2U;
+        while (ncap <= *pos + (size_t)need + 1U) ncap *= 2U;
+        char *nb = (char *)realloc(*buf, ncap);
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = ncap;
+    }
+}
+
 static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, int *out_mrt_count) {
     if (out_mrt_count) *out_mrt_count = 1;
     if (!bc || !g_d3d9.mtl_dev) return nil;
@@ -1665,7 +2052,7 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
     if (!is_ps && !is_vs) return nil;
     if (expect_ps != is_ps) return nil;
 
-    /* Pre-scan for DEF/DEFI/DEFB, DCL input/output semantics, and MRT oC1..oC3 */
+    /* Pre-scan for DEF/DEFI/DEFB, DCL input/output semantics, oDepth, and MRT oC1..oC3 */
     uint8_t def_mask[256] = {0};
     float def_vals[256][4];
     uint8_t defi_mask[16] = {0};
@@ -1678,6 +2065,7 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
         sm3_io_map.usage[i] = -1; sm3_io_map.idx[i] = 0;
     }
     int max_mrt = 0;
+    int has_depthout = 0;
     {
         size_t sidx = 1;
         for (int g = 0; g < 8192; g++) {
@@ -1735,27 +2123,32 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
             if (is_ps && rt == 8U) {
                 int ci = (int)(dst & 3U);
                 if (ci > max_mrt) max_mrt = ci;
+            } else if (is_ps && rt == 9U) {
+                has_depthout = 1;
             }
             sidx += np;
         }
     }
     int mrt_cnt = is_ps ? (max_mrt + 1) : 1;
+    int use_fout = is_ps && (mrt_cnt > 1 || has_depthout);
     if (out_mrt_count) *out_mrt_count = mrt_cnt;
 
-    size_t cap = 131072, pos = 0;
+    size_t cap = 16384, pos = 0;
     char *src = (char *)malloc(cap);
     if (!src) return nil;
+    int emit_ok = 1;
     #define EMIT(...) do { \
-        if (pos + 1024 < cap) pos += (size_t)snprintf(src + pos, cap - pos, __VA_ARGS__); \
+        if (emit_ok && !d9_buf_append(&src, &cap, &pos, __VA_ARGS__)) emit_ok = 0; \
     } while (0)
 
     EMIT("#include <metal_stdlib>\nusing namespace metal;\n"
          "struct VIn { float4 pos; float4 normal; float4 color[2]; float4 uv[8]; float4 blendw; float4 blendi; float4 tangent; float4 binormal; };\n"
          "struct Uniforms { float4x4 mvp; float4 info; };\n"
          "struct VOut { float4 pos [[position]]; float4 oD0; float4 oD1; float4 oT0; float4 oT1; float4 oT2; float4 oT3; float4 oT4; float4 oT5; float4 oT6; float4 oT7; };\n");
-    if (is_ps && mrt_cnt > 1) {
+    if (use_fout) {
         EMIT("struct FOut {\n");
         for (int m = 0; m < mrt_cnt; m++) EMIT("    float4 c%d [[color(%d)]];\n", m, m);
+        if (has_depthout) EMIT("    float depth [[depth(any)]];\n");
         EMIT("};\n");
     }
     if (!is_ps) {
@@ -1791,26 +2184,26 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
              "    (void)a0; (void)aL; (void)in_v; (void)u; (void)ic; (void)bc; (void)oFog; (void)oPts;\n");
     } else {
         EMIT("fragment %s d3d9_user_fs(VOut in [[stage_in]],\n"
+             "                             bool _ff [[front_facing]],\n"
              "                             constant Uniforms &u [[buffer(1)]],\n"
              "                             constant float4 *c [[buffer(3)]],\n"
              "                             constant int4 *ic_in [[buffer(4)]],\n"
-             "                             constant uint *bc_in [[buffer(5)]],\n"
-             "                             texture2d<float> tex0 [[texture(0)]],\n"
-             "                             texture2d<float> tex1 [[texture(1)]],\n"
-             "                             texture2d<float> tex2 [[texture(2)]],\n"
-             "                             texture2d<float> tex3 [[texture(3)]],\n"
-             "                             texture2d<float> tex4 [[texture(4)]],\n"
-             "                             texture2d<float> tex5 [[texture(5)]],\n"
-             "                             texture2d<float> tex6 [[texture(6)]],\n"
-             "                             texture2d<float> tex7 [[texture(7)]],\n"
-             "                             sampler samp0 [[sampler(0)]]) {\n"
-             "    float4 r[32]; for (int i=0;i<32;i++) r[i]=float4(0.0f);\n"
+             "                             constant uint *bc_in [[buffer(5)]],\n",
+             use_fout ? "FOut" : "float4");
+        for (int s = 0; s < D3D9_MAX_STAGES; s++) {
+            EMIT("                             texture2d<float> tex%d [[texture(%d)]],\n", s, s);
+        }
+        for (int s = 0; s < D3D9_MAX_STAGES; s++) {
+            EMIT("                             sampler samp%d [[sampler(%d)]]%s\n",
+                 s, s, (s + 1 < D3D9_MAX_STAGES) ? "," : ") {");
+        }
+        EMIT("    float4 r[32]; for (int i=0;i<32;i++) r[i]=float4(0.0f);\n"
              "    int4 ic[16]; for (int i=0;i<16;i++) ic[i]=ic_in[i];\n"
              "    uint bc[16]; for (int i=0;i<16;i++) bc[i]=bc_in[i];\n"
              "    int aL = 0;\n"
-             "    float4 oC0 = in.oD0, oC1 = float4(0.0f), oC2 = float4(0.0f), oC3 = float4(0.0f);\n"
-             "    (void)u; (void)c; (void)ic; (void)bc; (void)aL; (void)oC1; (void)oC2; (void)oC3;\n",
-             (mrt_cnt > 1) ? "FOut" : "float4");
+             "    const float4 _vface = float4(_ff ? 1.0f : -1.0f);\n"
+             "    float4 oC0 = in.oD0, oC1 = float4(0.0f), oC2 = float4(0.0f), oC3 = float4(0.0f), oDepth = float4(0.0f);\n"
+             "    (void)u; (void)c; (void)ic; (void)bc; (void)aL; (void)_vface; (void)oC1; (void)oC2; (void)oC3; (void)oDepth;\n");
     }
     for (int ci = 0; ci < 256; ci++) {
         if (def_mask[ci]) {
@@ -1828,6 +2221,7 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
 
     size_t idx = 1;
     int brace_depth = 0;
+    char blk_kind[64] = {0};
     for (int guard = 0; guard < 8192; guard++) {
         uint32_t tok = bc[idx++];
         uint32_t op = tok & 0xFFFFU;
@@ -1841,9 +2235,13 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
         if (op == 47U /* D3DSIO_DEFB */) { idx += 2; continue; }
         if (op == 31U /* D3DSIO_DCL */) { idx += (nparam ? nparam : 2U); continue; }
         if (op == 0U /* NOP */ || op == 28U /* RET */) continue;
-        if (op == 42U /* ELSE */) { if (brace_depth > 0) EMIT("    } else {\n"); continue; }
+        if (op == 42U /* ELSE */) { if (brace_depth > 0 && blk_kind[brace_depth - 1] == 'i') EMIT("    } else {\n"); continue; }
         if (op == 43U /* ENDIF */ || op == 39U /* ENDREP */ || op == 29U /* ENDLOOP */) {
-            if (brace_depth > 0) { EMIT("    }\n"); brace_depth--; }
+            if (brace_depth > 0) {
+                char bk = blk_kind[--brace_depth];
+                if (bk == 'l') EMIT("    } aL = _prev_aL%d; }\n", brace_depth);
+                else EMIT("    }\n");
+            }
             continue;
         }
         if (op == 44U /* BREAK */) { if (brace_depth > 0) EMIT("    break;\n"); continue; }
@@ -1868,7 +2266,8 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
                 char a0[96]; d9_fmt_reg(a0, sizeof(a0), p[0], rel[0], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
                 EMIT("    if ((%s).x != 0.0f) {\n", a0);
             }
-            brace_depth++; continue;
+            if (brace_depth < 64) blk_kind[brace_depth++] = 'i';
+            continue;
         }
         if (op == 41U /* IFC */ || op == 45U /* BREAKC */) {
             char a0[96], a1[96];
@@ -1880,30 +2279,36 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
             else if (cmp_op == 4) cop = "<"; else if (cmp_op == 5) cop = "!=";
             else if (cmp_op == 6) cop = "<=";
             if (op == 45U) { if (brace_depth > 0) EMIT("    if ((%s).x %s (%s).x) break;\n", a0, cop, a1); }
-            else { EMIT("    if ((%s).x %s (%s).x) {\n", a0, cop, a1); brace_depth++; }
+            else {
+                EMIT("    if ((%s).x %s (%s).x) {\n", a0, cop, a1);
+                if (brace_depth < 64) blk_kind[brace_depth++] = 'i';
+            }
             continue;
         }
         if (op == 38U /* REP */) {
             uint32_t ri = p[0] & 15U;
             EMIT("    for (int _rep%d = 0; _rep%d < clamp(ic[%u].x, 0, 64); _rep%d++) {\n", guard, guard, ri, guard);
-            brace_depth++; continue;
+            if (brace_depth < 64) blk_kind[brace_depth++] = 'r';
+            continue;
         }
-        if (op == 27U /* LOOP */ && nops >= 2U) {
+        if (op == 27U /* LOOP */ && nops >= 2U && brace_depth < 64) {
             uint32_t ri = p[1] & 15U;
-            EMIT("    for (int _lp%d = 0; _lp%d < clamp(ic[%u].x, 0, 64); _lp%d++) { aL = ic[%u].y + _lp%d * ic[%u].z;\n",
-                 guard, guard, ri, guard, ri, guard, ri);
-            brace_depth++; continue;
+            EMIT("    { int _prev_aL%d = aL; for (int _lp%d = 0; _lp%d < clamp(ic[%u].x, 0, 64); _lp%d++) { aL = ic[%u].y + _lp%d * ic[%u].z;\n",
+                 brace_depth, guard, guard, ri, guard, ri, guard, ri);
+            blk_kind[brace_depth++] = 'l';
+            continue;
         }
         if (op == 65U /* TEXKILL */ && is_ps) {
             char a0[96]; d9_fmt_reg(a0, sizeof(a0), p[0], rel[0], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
             EMIT("    if (any((%s).xyz < 0.0f)) discard_fragment();\n", a0);
             continue;
         }
-        char dst[96], s0[128] = "float4(0.0f)", s1[128] = "float4(0.0f)", s2[128] = "float4(0.0f)";
+        char dst[96], s0[128] = "float4(0.0f)", s1[128] = "float4(0.0f)", s2[128] = "float4(0.0f)", s3[128] = "float4(0.0f)";
         d9_fmt_reg(dst, sizeof(dst), p[0], 0U, is_ps, 1, is_sm3, def_mask, &sm3_io_map);
         if (nops > 1) d9_fmt_reg(s0, sizeof(s0), p[1], rel[1], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
         if (nops > 2) d9_fmt_reg(s1, sizeof(s1), p[2], rel[2], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
         if (nops > 3) d9_fmt_reg(s2, sizeof(s2), p[3], rel[3], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
+        if (nops > 4) d9_fmt_reg(s3, sizeof(s3), p[4], rel[4], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
         const char *ms = d9_mask_swiz(p[0]);
         int sat = ((p[0] >> 20) & 1U) != 0;
         char rhs[768] = "float4(0.0f)";
@@ -1960,24 +2365,30 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
             case 46: /* D3DSIO_MOVA */
                 snprintf(rhs, sizeof(rhs), "round(%s)", s0); break;
             case 66: { /* TEXLD / TEXLDP / TEXLDB */
-                uint32_t samp = (nops > 2) ? (p[2] & 7U) : 0U;
+                uint32_t samp = (nops > 2) ? (p[2] & 15U) : 0U;
                 uint32_t sp = (tok >> 16) & 3U;
                 if (is_ps) {
-                    if (sp == 1U) snprintf(rhs, sizeof(rhs), "tex%u.sample(samp0, (%s).xy / max(abs((%s).w), 1e-6f))", samp, s0, s0);
-                    else if (sp == 2U) snprintf(rhs, sizeof(rhs), "tex%u.sample(samp0, (%s).xy, bias((%s).w))", samp, s0, s0);
-                    else snprintf(rhs, sizeof(rhs), "tex%u.sample(samp0, (%s).xy)", samp, s0);
+                    if (sp == 1U) snprintf(rhs, sizeof(rhs), "tex%u.sample(samp%u, (%s).xy / max(abs((%s).w), 1e-6f))", samp, samp, s0, s0);
+                    else if (sp == 2U) snprintf(rhs, sizeof(rhs), "tex%u.sample(samp%u, (%s).xy, bias((%s).w))", samp, samp, s0, s0);
+                    else snprintf(rhs, sizeof(rhs), "tex%u.sample(samp%u, (%s).xy)", samp, samp, s0);
                 } else snprintf(rhs, sizeof(rhs), "float4(1.0f)");
                 break;
             }
             case 80: snprintf(rhs, sizeof(rhs), "select((%s), (%s), (%s) > 0.5f)", s2, s1, s0); break;
             case 88: snprintf(rhs, sizeof(rhs), "select((%s), (%s), (%s) >= 0.0f)", s2, s1, s0); break;
-            case 89: snprintf(rhs, sizeof(rhs), "float4(dot((%s).xy, (%s).xy) + (%s).x)", s0, s1, s2); break;
-            case 90: snprintf(rhs, sizeof(rhs), "float4(dot((%s).xy, (%s).xy))", s0, s1); break;
-            case 92: snprintf(rhs, sizeof(rhs), is_ps ? "dfdx(%s)" : "float4(0.0f)", s0); break;
-            case 93: snprintf(rhs, sizeof(rhs), is_ps ? "dfdy(%s)" : "float4(0.0f)", s0); break;
+            case 89: snprintf(rhs, sizeof(rhs), "((%s) + (%s))", s0, s1); break; /* BEM */
+            case 90: snprintf(rhs, sizeof(rhs), "float4(dot((%s).xy, (%s).xy) + (%s).x)", s0, s1, s2); break; /* DP2ADD */
+            case 91: snprintf(rhs, sizeof(rhs), is_ps ? "dfdx(%s)" : "float4(0.0f)", s0); break; /* DSX */
+            case 92: snprintf(rhs, sizeof(rhs), is_ps ? "dfdy(%s)" : "float4(0.0f)", s0); break; /* DSY */
+            case 93: { /* TEXLDD: dst, coord, sampler, ddx, ddy */
+                uint32_t samp = (nops > 2) ? (p[2] & 15U) : 0U;
+                if (is_ps) snprintf(rhs, sizeof(rhs), "tex%u.sample(samp%u, (%s).xy, gradient2d((%s).xy, (%s).xy))", samp, samp, s0, s2, s3);
+                else snprintf(rhs, sizeof(rhs), "float4(1.0f)");
+                break;
+            }
             case 95: { /* TEXLDL */
-                uint32_t samp = (nops > 2) ? (p[2] & 7U) : 0U;
-                if (is_ps) snprintf(rhs, sizeof(rhs), "tex%u.sample(samp0, (%s).xy, level((%s).w))", samp, s0, s0);
+                uint32_t samp = (nops > 2) ? (p[2] & 15U) : 0U;
+                if (is_ps) snprintf(rhs, sizeof(rhs), "tex%u.sample(samp%u, (%s).xy, level((%s).w))", samp, samp, s0, s0);
                 else snprintf(rhs, sizeof(rhs), "float4(1.0f)");
                 break;
             }
@@ -1986,20 +2397,31 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
         if (sat) EMIT("    { float4 _t = saturate(%s); %s = _t%s; }\n", rhs, dst, ms);
         else     EMIT("    { float4 _t = (%s); %s = _t%s; }\n", rhs, dst, ms);
     }
-    while (brace_depth-- > 0) EMIT("    }\n");
+    while (brace_depth > 0) {
+        char bk = blk_kind[--brace_depth];
+        if (bk == 'l') EMIT("    } aL = _prev_aL%d; }\n", brace_depth);
+        else EMIT("    }\n");
+    }
 
     if (!is_ps) {
         EMIT("    VOut o; o.pos = oPos; o.oD0 = oD0; o.oD1 = oD1;\n"
              "    o.oT0 = oT0; o.oT1 = oT1; o.oT2 = oT2; o.oT3 = oT3;\n"
              "    o.oT4 = oT4; o.oT5 = oT5; o.oT6 = oT6; o.oT7 = oT7; return o;\n}\n");
-    } else if (mrt_cnt > 1) {
+    } else if (use_fout) {
         EMIT("    FOut fo;\n");
         for (int m = 0; m < mrt_cnt; m++) EMIT("    fo.c%d = oC%d;\n", m, m);
+        if (has_depthout) EMIT("    fo.depth = oDepth.x;\n");
         EMIT("    return fo;\n}\n");
     } else {
         EMIT("    return oC0;\n}\n");
     }
     #undef EMIT
+
+    if (!emit_ok) {
+        fprintf(stderr, "[D3D9-MSL] OOM emitting shader (ps=%d)\n", is_ps);
+        free(src);
+        return nil;
+    }
 
     id<MTLFunction> fn = nil;
     @autoreleasepool {
@@ -2007,9 +2429,12 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
         id<MTLLibrary> lib = [g_d3d9.mtl_dev newLibraryWithSource:[NSString stringWithUTF8String:src]
                                                           options:nil error:&err];
         if (lib) fn = [lib newFunctionWithName:(is_ps ? @"d3d9_user_fs" : @"d3d9_user_vs")];
-        else if (err && getenv("ELF64_D3D9_TRACE")) {
+        else {
             static int nerr = 0;
-            if (++nerr <= 5) fprintf(stderr, "[D3D9-MSL] compile err (ps=%d): %s\n", is_ps, err.localizedDescription.UTF8String);
+            if (++nerr <= 16 || getenv("ELF64_D3D9_TRACE")) {
+                fprintf(stderr, "[D3D9-MSL] compile err (ps=%d ver=0x%x): %s\n",
+                        is_ps, ver, err ? err.localizedDescription.UTF8String : "unknown");
+            }
         }
     }
     free(src);
@@ -2017,6 +2442,18 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
 }
 
 static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) {
+    if (g_d3d9.bound_vs && (g_d3d9.bound_vs >= D3D9_MAX_SHADERS ||
+                            !g_d3d9_shaders[g_d3d9.bound_vs].used ||
+                            g_d3d9_shaders[g_d3d9.bound_vs].compile_failed ||
+                            !g_d3d9_shaders[g_d3d9.bound_vs].mtl_fn)) {
+        return nil;
+    }
+    if (g_d3d9.bound_ps && (g_d3d9.bound_ps >= D3D9_MAX_SHADERS ||
+                            !g_d3d9_shaders[g_d3d9.bound_ps].used ||
+                            g_d3d9_shaders[g_d3d9.bound_ps].compile_failed ||
+                            !g_d3d9_shaders[g_d3d9.bound_ps].mtl_fn)) {
+        return nil;
+    }
     int blend = g_d3d9.render_states[27 /* D3DRS_ALPHABLENDENABLE */] != 0;
     uint32_t sb = g_d3d9.render_states[19 /* D3DRS_SRCBLEND */];
     uint32_t db = g_d3d9.render_states[20 /* D3DRS_DESTBLEND */];
@@ -2024,7 +2461,7 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
     id<MTLTexture> rt0 = d9_get_rt_tex(0);
     for (int m = 0; m < mrt_cnt && m < D3D9_MAX_MRTS; m++) {
         id<MTLTexture> rtm = d9_get_rt_tex(m);
-        if (!rtm) rtm = rt0;
+        if (!rtm || (rt0 && (rtm.width != rt0.width || rtm.height != rt0.height))) rtm = rt0;
         rt_fmts[m] = rtm ? rtm.pixelFormat : MTLPixelFormatBGRA8Unorm;
     }
     if (!g_d3d9.bound_vs && !g_d3d9.bound_ps && has_depth && mrt_cnt == 1 &&
@@ -2040,11 +2477,9 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
             return g_d3d9_psos[i].pso;
         }
     }
-    id<MTLFunction> vfn = (g_d3d9.bound_vs && g_d3d9.bound_vs < D3D9_MAX_SHADERS && g_d3d9_shaders[g_d3d9.bound_vs].mtl_fn)
-                          ? g_d3d9_shaders[g_d3d9.bound_vs].mtl_fn : g_d3d9.mtl_default_vs;
-    id<MTLFunction> ffn = (g_d3d9.bound_ps && g_d3d9.bound_ps < D3D9_MAX_SHADERS && g_d3d9_shaders[g_d3d9.bound_ps].mtl_fn)
-                          ? g_d3d9_shaders[g_d3d9.bound_ps].mtl_fn : g_d3d9.mtl_default_fs;
-    if (!vfn || !ffn) return g_d3d9.mtl_pso;
+    id<MTLFunction> vfn = g_d3d9.bound_vs ? g_d3d9_shaders[g_d3d9.bound_vs].mtl_fn : g_d3d9.mtl_default_vs;
+    id<MTLFunction> ffn = g_d3d9.bound_ps ? g_d3d9_shaders[g_d3d9.bound_ps].mtl_fn : g_d3d9.mtl_default_fs;
+    if (!vfn || !ffn) return nil;
     @autoreleasepool {
         NSError *err = nil;
         MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
@@ -2060,9 +2495,19 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
                 pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
             }
         }
-        if (has_depth) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        if (has_depth) {
+            pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        }
         id<MTLRenderPipelineState> pso = [g_d3d9.mtl_dev newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!pso) return g_d3d9.mtl_pso;
+        if (!pso) {
+            static int perr = 0;
+            if (++perr <= 16 || getenv("ELF64_D3D9_TRACE")) {
+                fprintf(stderr, "[D3D9-PSO] create err (vs=%u ps=%u): %s\n",
+                        g_d3d9.bound_vs, g_d3d9.bound_ps, err ? err.localizedDescription.UTF8String : "unknown");
+            }
+            return nil;
+        }
         for (int i = 0; i < D3D9_MAX_PSOS; i++) {
             if (!g_d3d9_psos[i].used) {
                 g_d3d9_psos[i].used = 1;
@@ -2089,9 +2534,11 @@ static void d9d_CreateShaderCommon(CPU64 *c, int is_ps) {
     for (int i = 1; i < D3D9_MAX_SHADERS; i++) {
         if (!g_d3d9_shaders[i].used) {
             int mrt = 1;
+            id<MTLFunction> fn = d9_compile_bytecode((const uint32_t *)RT_PTR(fn_va), is_ps, &mrt);
             g_d3d9_shaders[i].used = 1;
             g_d3d9_shaders[i].is_ps = is_ps;
-            g_d3d9_shaders[i].mtl_fn = d9_compile_bytecode((const uint32_t *)RT_PTR(fn_va), is_ps, &mrt);
+            g_d3d9_shaders[i].mtl_fn = fn;
+            g_d3d9_shaders[i].compile_failed = (fn == nil);
             g_d3d9_shaders[i].mrt_count = mrt;
             W32(out, com32_alloc_obj(g_vt_shd9, (uint32_t)i, is_ps ? 0xD907U : 0xD906U));
             c->rax = 0;
@@ -2208,29 +2655,85 @@ static void d9d_SetPSConstB(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 
+static MTLCompareFunction d9_cmp_to_mtl(uint32_t zf) {
+    switch (zf) {
+        case 1U: return MTLCompareFunctionNever;
+        case 2U: return MTLCompareFunctionLess;
+        case 3U: return MTLCompareFunctionEqual;
+        case 4U: return MTLCompareFunctionLessEqual;
+        case 5U: return MTLCompareFunctionGreater;
+        case 6U: return MTLCompareFunctionNotEqual;
+        case 7U: return MTLCompareFunctionGreaterEqual;
+        case 8U: return MTLCompareFunctionAlways;
+        default: return MTLCompareFunctionLessEqual;
+    }
+}
+static id<MTLDepthStencilState> d9_get_dss(int z_en, int z_wr, uint32_t z_func) {
+    int e = z_en ? 1 : 0, w = z_wr ? 1 : 0;
+    uint32_t f = (z_func >= 1U && z_func <= 8U) ? z_func : 4U;
+    if (!e) return g_d3d9.mtl_dss_off;
+    if (!g_d3d9.mtl_dss_cache[e][w][f] && g_d3d9.mtl_dev) {
+        MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
+        dsd.depthCompareFunction = d9_cmp_to_mtl(f);
+        dsd.depthWriteEnabled = w ? YES : NO;
+        g_d3d9.mtl_dss_cache[e][w][f] = [g_d3d9.mtl_dev newDepthStencilStateWithDescriptor:dsd];
+    }
+    return g_d3d9.mtl_dss_cache[e][w][f] ? g_d3d9.mtl_dss_cache[e][w][f] : (w ? g_d3d9.mtl_dss_on : g_d3d9.mtl_dss_ro);
+}
+
 static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, uint32_t stride,
                            size_t vb_bytes, const uint8_t *idx_ptr, size_t ib_bytes, int idx_32, int base_v) {
     id<MTLTexture> rt0 = d9_get_rt_tex(0);
     if (!g_d3d9.mtl_q || !rt0 || !g_d3d9.mtl_pso || !vbase || stride == 0 || pcnt == 0) return;
-    uint32_t nverts = d9_prim_vert_count(ptype, pcnt);
-    if (nverts == 0 || nverts > 262144U) return;
+    uint32_t src_verts = d9_prim_vert_count(ptype, pcnt);
+    if (src_verts == 0 || src_verts > 262144U) return;
     size_t isz = idx_32 ? 4U : 2U;
-    if (idx_ptr && ib_bytes != SIZE_MAX && (size_t)nverts > ib_bytes / isz) return;
-    size_t max_verts = vb_bytes / stride;
-    D3D9MtlVert *verts = (D3D9MtlVert *)calloc(nverts, sizeof(D3D9MtlVert));
-    if (!verts) return;
-    for (uint32_t i = 0; i < nverts; i++) {
-        int64_t sv;
-        if (idx_ptr) {
-            if (idx_32) { uint32_t v32 = 0; memcpy(&v32, idx_ptr + (size_t)i * 4U, 4); sv = (int64_t)v32 + (int64_t)base_v; }
-            else        { uint16_t v16 = 0; memcpy(&v16, idx_ptr + (size_t)i * 2U, 2); sv = (int64_t)v16 + (int64_t)base_v; }
-        } else {
-            sv = (int64_t)i + (int64_t)base_v;
-        }
-        if (sv < 0 || (size_t)sv >= max_verts) continue;
-        size_t voff = (size_t)sv * (size_t)stride;
-        d9_unpack_vertex(vbase + voff, vb_bytes - voff, (uint32_t)sv, g_d3d9.fvf, &verts[i]);
+    if (idx_ptr && ib_bytes != SIZE_MAX && (size_t)src_verts > ib_bytes / isz) return;
+    int is_fan = (ptype == 6U /* D3DPT_TRIANGLEFAN */);
+    uint32_t draw_verts = is_fan ? (pcnt * 3U) : src_verts;
+    if (draw_verts == 0 || draw_verts > 262144U) return;
+
+    uint32_t inst_cnt = 1U;
+    if (g_d3d9.stream_freq[0] & 0x40000000U /* D3DSTREAMSOURCE_INDEXEDDATA */) {
+        uint32_t n = g_d3d9.stream_freq[0] & 0x3FFFFFFFU;
+        if (n > 0U) inst_cnt = n;
     }
+    uint32_t max_inst = 262144U / draw_verts;
+    if (max_inst < 1U) max_inst = 1U;
+    if (inst_cnt > max_inst) inst_cnt = max_inst;
+
+    size_t max_verts = vb_bytes / stride;
+    uint32_t total_verts = draw_verts * inst_cnt;
+    D3D9MtlVert *verts = (D3D9MtlVert *)calloc(total_verts, sizeof(D3D9MtlVert));
+    if (!verts) return;
+    D3D9MtlVert *fan_src = is_fan ? (D3D9MtlVert *)calloc(src_verts, sizeof(D3D9MtlVert)) : NULL;
+    if (is_fan && !fan_src) { free(verts); return; }
+
+    for (uint32_t inst = 0; inst < inst_cnt; inst++) {
+        D3D9MtlVert *dst = verts + (size_t)inst * (size_t)draw_verts;
+        D3D9MtlVert *tmp = is_fan ? fan_src : dst;
+        if (is_fan) memset(tmp, 0, (size_t)src_verts * sizeof(D3D9MtlVert));
+        for (uint32_t i = 0; i < src_verts; i++) {
+            int64_t sv;
+            if (idx_ptr) {
+                if (idx_32) { uint32_t v32 = 0; memcpy(&v32, idx_ptr + (size_t)i * 4U, 4); sv = (int64_t)v32 + (int64_t)base_v; }
+                else        { uint16_t v16 = 0; memcpy(&v16, idx_ptr + (size_t)i * 2U, 2); sv = (int64_t)v16 + (int64_t)base_v; }
+            } else {
+                sv = (int64_t)i + (int64_t)base_v;
+            }
+            if (sv < 0 || (size_t)sv >= max_verts) continue;
+            size_t voff = (size_t)sv * (size_t)stride;
+            d9_unpack_vertex(vbase + voff, vb_bytes - voff, (uint32_t)sv, inst, g_d3d9.fvf, &tmp[i]);
+        }
+        if (is_fan) {
+            for (uint32_t t = 0; t < pcnt; t++) {
+                dst[t * 3U + 0U] = fan_src[0];
+                dst[t * 3U + 1U] = fan_src[t + 1U];
+                dst[t * 3U + 2U] = fan_src[t + 2U];
+            }
+        }
+    }
+    free(fan_src);
 
     D3D9MtlUniforms u;
     float wv[16];
@@ -2255,30 +2758,37 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
                  ? g_d3d9_shaders[g_d3d9.bound_ps].mrt_count : 1;
     if (ps_mrt < 1) ps_mrt = 1;
     if (ps_mrt > D3D9_MAX_MRTS) ps_mrt = D3D9_MAX_MRTS;
-    int has_depth = (g_d3d9.mtl_depth && g_d3d9.mtl_depth.width == rt0.width && g_d3d9.mtl_depth.height == rt0.height);
+    id<MTLTexture> ds = d9_get_ds_tex();
+    int has_depth = (ds && ds.width == rt0.width && ds.height == rt0.height);
+
+    id<MTLRenderPipelineState> pso = d9_get_active_pso(has_depth, ps_mrt);
+    if (!pso) { free(verts); return; }
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g_d3d9.mtl_q commandBuffer];
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         for (int m = 0; m < ps_mrt; m++) {
             id<MTLTexture> rtm = d9_get_rt_tex(m);
-            if (!rtm) rtm = rt0;
+            if (!rtm || rtm.width != rt0.width || rtm.height != rt0.height) rtm = rt0;
             rp.colorAttachments[(NSUInteger)m].texture = rtm;
             rp.colorAttachments[(NSUInteger)m].loadAction = MTLLoadActionLoad;
             rp.colorAttachments[(NSUInteger)m].storeAction = MTLStoreActionStore;
         }
         if (has_depth) {
-            rp.depthAttachment.texture = g_d3d9.mtl_depth;
+            rp.depthAttachment.texture = ds;
             rp.depthAttachment.loadAction = MTLLoadActionLoad;
             rp.depthAttachment.storeAction = MTLStoreActionStore;
+            rp.stencilAttachment.texture = ds;
+            rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+            rp.stencilAttachment.storeAction = MTLStoreActionStore;
         }
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-        id<MTLRenderPipelineState> pso = d9_get_active_pso(has_depth, ps_mrt);
         [enc setRenderPipelineState:pso];
         if (has_depth) {
             int z_en = g_d3d9.render_states[7 /* D3DRS_ZENABLE */] != 0;
             int z_wr = g_d3d9.render_states[14 /* D3DRS_ZWRITEENABLE */] != 0;
-            id<MTLDepthStencilState> dss = !z_en ? g_d3d9.mtl_dss_off : (z_wr ? g_d3d9.mtl_dss_on : g_d3d9.mtl_dss_ro);
+            uint32_t z_fn = g_d3d9.render_states[23 /* D3DRS_ZFUNC */];
+            id<MTLDepthStencilState> dss = d9_get_dss(z_en, z_wr, z_fn);
             if (dss) [enc setDepthStencilState:dss];
         }
         uint32_t cull = g_d3d9.render_states[22 /* D3DRS_CULLMODE */];
@@ -2302,7 +2812,7 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
             }
         }
         id<MTLBuffer> vbuf = [g_d3d9.mtl_dev newBufferWithBytes:verts
-                                                         length:nverts * sizeof(D3D9MtlVert)
+                                                         length:(size_t)total_verts * sizeof(D3D9MtlVert)
                                                         options:MTLResourceStorageModeShared];
         [enc setVertexBuffer:vbuf offset:0 atIndex:0];
         [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
@@ -2318,10 +2828,14 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
             id<MTLTexture> t = (tid >= 1U && tid < D3D9_MAX_TEXS && g_d3d9_texs[tid].used && g_d3d9_texs[tid].mtl_tex)
                                ? g_d3d9_texs[tid].mtl_tex : g_d3d9.mtl_dummy_tex;
             if (t) [enc setFragmentTexture:t atIndex:(NSUInteger)s];
+            id<MTLSamplerState> smp = d9_get_sampler(s);
+            if (smp) [enc setFragmentSamplerState:smp atIndex:(NSUInteger)s];
         }
-        if (g_d3d9.mtl_samp) [enc setFragmentSamplerState:g_d3d9.mtl_samp atIndex:0];
-        [enc drawPrimitives:mt vertexStart:0 vertexCount:nverts];
-        g_d3d9_draw_count++;
+        for (uint32_t inst = 0; inst < inst_cnt; inst++) {
+            if (inst > 0U) [enc setVertexBufferOffset:(size_t)inst * (size_t)draw_verts * sizeof(D3D9MtlVert) atIndex:0];
+            [enc drawPrimitives:mt vertexStart:0 vertexCount:draw_verts];
+            g_d3d9_draw_count++;
+        }
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -2388,7 +2902,7 @@ static void d9_GetAdapterIdentifier(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t out = x86_arg(c, 3); stdcall_clean(c, 4);
     if (out) {
-        memset(RT_PTR(out), 0, 1088);
+        memset(RT_PTR(out), 0, 1100);
         @autoreleasepool {
             id<MTLDevice> dev = g_d3d9.mtl_dev ? g_d3d9.mtl_dev : MTLCreateSystemDefaultDevice();
             const char *gpu = (dev && dev.name) ? [dev.name UTF8String] : "Apple Metal GPU";
@@ -2396,6 +2910,10 @@ static void d9_GetAdapterIdentifier(CPU64 *c, void *ud) {
             snprintf((char *)RT_PTR(out + 512), 512, "%s", gpu);
             snprintf((char *)RT_PTR(out + 1024), 32, "\\\\.\\DISPLAY1");
         }
+        W64(out + 1056, 0x0009001200000001ULL); /* DriverVersion */
+        W32(out + 1064, 0x106BU); /* VendorId: Apple */
+        W32(out + 1068, 0x0001U); /* DeviceId */
+        W32(out + 1080, 0x4D544C39U); /* DeviceIdentifier GUID */
     }
     c->rax = 0;
 }
@@ -2463,7 +2981,7 @@ static void d3d9_init_vtables(void) {
         d9_ok_2, d9_ok_2, d9_ok_3, d9_ok_3, d9_ok_3, d9_ok_3, d9_ok_3, d9_ok_3, /* 49..56 */
         d9d_SetRenderState, d9d_GetRenderState,             /* 57..58 */
         d9d_CreateStateBlock, d9_ok_1, d9_ok_2, d9_ok_2, d9_ok_2, d9_ok_3, d9d_SetTexture, /* 59..65 */
-        d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_2,        /* 66..70 */
+        d9_ok_4, d9_ok_4, d9d_GetSamplerState, d9d_SetSamplerState, d9_ok_2,        /* 66..70 */
         d9_ok_3, d9_ok_3, d9_ok_2, d9_ok_2, d9d_SetScissorRect, d9_ok_2, /* 71..76 */
         d9_ok_2, d9_ok_1, d9_ok_2, d9_ok_1,                 /* 77..80 */
         d9d_DrawPrimitive, d9d_DrawIndexedPrimitive,        /* 81..82 */
@@ -2471,7 +2989,7 @@ static void d3d9_init_vtables(void) {
         d9_ok_7, d9d_CreateVertexDeclaration, d9d_SetVertexDeclaration, d9d_GetVertexDeclaration, d9d_SetFVF, d9d_GetFVF, /* 85..90 */
         d9d_CreateVertexShader, d9d_SetVertexShader, d9d_GetVertexShader, /* 91..93 */
         d9d_SetVSConstF, d9d_GetVSConstF, d9d_SetVSConstI, d9_ok_4, d9d_SetVSConstB, d9_ok_4, /* 94..99 */
-        d9d_SetStreamSource, d9_ok_5, d9_ok_3, d9_ok_3, d9d_SetIndices, d9_ok_2, /* 100..105 */
+        d9d_SetStreamSource, d9_ok_5, d9d_SetStreamSourceFreq, d9d_GetStreamSourceFreq, d9d_SetIndices, d9_ok_2, /* 100..105 */
         d9d_CreatePixelShader, d9d_SetPixelShader, d9d_GetPixelShader, d9d_SetPSConstF, d9d_GetPSConstF, d9d_SetPSConstI, d9_ok_4, d9d_SetPSConstB, d9_ok_4, /* 106..114 */
         d9_ok_4, d9_ok_4, d9_ok_2, d9d_CreateQuery          /* 115..118 */
     };
@@ -2640,7 +3158,9 @@ static uint32_t d3dx_alloc_tex(int w, int h) {
             g_d3d9_texs[i].h = h;
             g_d3d9_texs[i].fmt = 21U;
             g_d3d9_texs[i].usage = 0;
-            g_d3d9_texs[i].guest_va = rt_alloc32((size_t)w * (size_t)h * 4U);
+            g_d3d9_texs[i].guest_va = d9_alloc_guest((size_t)w * (size_t)h * 4U, &g_d3d9_texs[i].guest_cap);
+            g_d3d9_texs[i].is_rt_only = 0;
+            g_d3d9_texs[i].tex_obj_alive = 1;
             g_d3d9_texs[i].surf_obj = 0;
             return i;
         }
