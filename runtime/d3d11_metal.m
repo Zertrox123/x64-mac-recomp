@@ -274,6 +274,7 @@ typedef struct {
     int                  num_rts;
     MTLPixelFormat       depth_fmt;
     uint32_t             vb_strides[16];
+    uint16_t             vb_present;
     int                  layer_mode; /* 0 none, 1 slice from the instance id, 2.. slice written by the vertex shader */
     id<MTLRenderPipelineState> pso;
 } PsoCacheEntry;
@@ -373,7 +374,7 @@ static uint32_t dxgi_bpp(uint32_t fmt) {
         case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 56: case 57: case 58: case 59:
         case 85: case 86: case 115: return 2; /* RG8 / R16 / B5G6R5 / B5G5R5A1 / B4G4R4A4 */
         case 10: case 11: case 12: case 13: case 14:
-        case 19: case 20: case 44: case 45: return 8; /* RGBA16 / R32G8X24 */
+        case 9: case 15: case 19: case 20: case 44: case 45: return 8; /* RGBA16 / RG32_TYPELESS / R32G8X24 */
         case 1:  case 2:  case 3:  case 4:  return 16;          /* RGBA32 */
         case 16: case 17: case 18: return 8;                    /* RG32 */
         default: return 4;                                      /* RGBA8 / BGRA8 / R32 / RG16 */
@@ -455,7 +456,8 @@ static MTLPixelFormat dxgi_to_mtl_pixel(uint32_t fmt) {
         case 86:                   return MTLPixelFormatBGR5A1Unorm; /* 115 (B4G4R4A4) differs from Metal ABGR4 channel order */
         case 40:                   return MTLPixelFormatDepth32Float;
         case 55:                   return MTLPixelFormatDepth16Unorm; /* the unit of a depth bias depends on the format */
-        case 5:  case 6:  case 7:  case 8:  return MTLPixelFormatInvalid; /* RGB32 has no Metal pixel format */
+        case 5:  case 6:  case 7:  case 8:
+        case 115:                  return MTLPixelFormatInvalid; /* RGB32 unsupported; B4G4R4A4 channel order differs */
         default:                   return MTLPixelFormatRGBA8Unorm;
     }
 }
@@ -494,6 +496,7 @@ static uint32_t mtl_min_row_pitch(MTLPixelFormat mf, uint32_t w) {
         case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Sint:
         case MTLPixelFormatR16Float: case MTLPixelFormatR16Unorm:
         case MTLPixelFormatR16Uint: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Sint:
+        case MTLPixelFormatB5G6R5Unorm: case MTLPixelFormatBGR5A1Unorm: case MTLPixelFormatDepth16Unorm:
             return w * 2U;
         case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA16Unorm:
         case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Sint:
@@ -521,6 +524,10 @@ static MTLBlendFactor d3d_to_mtl_blend(uint32_t b) {
         case 11: return MTLBlendFactorSourceAlphaSaturated;
         case 14: return MTLBlendFactorBlendColor;
         case 15: return MTLBlendFactorOneMinusBlendColor;
+        case 16: return MTLBlendFactorSource1Color;
+        case 17: return MTLBlendFactorOneMinusSource1Color;
+        case 18: return MTLBlendFactorSource1Alpha;
+        case 19: return MTLBlendFactorOneMinusSource1Alpha;
         default: return MTLBlendFactorOne;
     }
 }
@@ -564,6 +571,7 @@ static MTLVertexFormat dxgi_to_mtl_vertex(uint32_t fmt) {
         case 16: return MTLVertexFormatFloat2;
         case 17: return MTLVertexFormatUInt2;
         case 18: return MTLVertexFormatInt2;
+        case 24: return MTLVertexFormatUInt1010102Normalized;
         case 28: return MTLVertexFormatUChar4Normalized;
         case 30: return MTLVertexFormatUChar4;
         case 31: return MTLVertexFormatChar4Normalized;
@@ -814,6 +822,13 @@ static void com_QueryInterface(CPU64 *c, void *ud) {
         c->rax = 0x80004002ULL;
         return;
     }
+    /* Return E_NOINTERFACE for IDXGISwapChain1..4 so callers stay within g_vt_swapchain[20]. */
+    if (b && b->kind == COM_SWAPCHAIN &&
+        (iid0 == 0x790a45f7U || iid0 == 0xa8be2ac4U || iid0 == 0x94d99bdbU || iid0 == 0x3d585d5aU)) {
+        if (c->r8) W64(c->r8, 0);
+        c->rax = 0x80004002ULL;
+        return;
+    }
     if (c->r8) W64(c->r8, c->rcx);
     if (b) com_addref_obj(b);
     c->rax = S_OK_HR;
@@ -881,10 +896,14 @@ static D3D11Texture2DObj *create_tex2d_ex(D3D11DeviceObj *dev, uint32_t w, uint3
         ? (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
            (mfmt == MTLPixelFormatDepth32Float_Stencil8 ? MTLTextureUsagePixelFormatView : 0))
         : ((usage == 3 || is_bc)
-            ? MTLTextureUsageShaderRead
+            ? (MTLTextureUsageShaderRead |
+               (usage != 3 && ((dxgi_fmt >= 70 && dxgi_fmt <= 78) || (dxgi_fmt >= 97 && dxgi_fmt <= 99))
+                    ? MTLTextureUsagePixelFormatView : 0))
             : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
                (mtl_is_srgb_fmt(mfmt) ? 0 : MTLTextureUsageShaderWrite) |
-               ((dxgi_fmt == 27 || dxgi_fmt == 28 || dxgi_fmt == 29 || dxgi_fmt == 39 ||
+               ((dxgi_fmt == 1 || dxgi_fmt == 9 || dxgi_fmt == 15 || dxgi_fmt == 23 ||
+                 dxgi_fmt == 27 || dxgi_fmt == 28 || dxgi_fmt == 29 || dxgi_fmt == 33 ||
+                 dxgi_fmt == 39 || dxgi_fmt == 48 || dxgi_fmt == 53 || dxgi_fmt == 60 ||
                  dxgi_fmt == 87 || dxgi_fmt == 90 || dxgi_fmt == 91) ? MTLTextureUsagePixelFormatView : 0)));
     id<MTLTexture> tex = [dev->mtl_dev newTextureWithDescriptor:td];
     if (!tex) return NULL;
@@ -1181,28 +1200,47 @@ static void view_GetResource(CPU64 *c, void *ud) {
     d3d11_unlock();
 }
 
+static int mtl_fmt_family(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatBC1_RGBA: case MTLPixelFormatBC1_RGBA_sRGB: return 1;
+        case MTLPixelFormatBC2_RGBA: case MTLPixelFormatBC2_RGBA_sRGB: return 2;
+        case MTLPixelFormatBC3_RGBA: case MTLPixelFormatBC3_RGBA_sRGB: return 3;
+        case MTLPixelFormatBC7_RGBAUnorm: case MTLPixelFormatBC7_RGBAUnorm_sRGB: return 4;
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRGBA8Sint: return 5;
+        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: return 6;
+        case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA16Unorm:
+        case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Sint: return 7;
+        case MTLPixelFormatRGBA32Float: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: return 8;
+        case MTLPixelFormatRG32Float: case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: return 9;
+        case MTLPixelFormatRG16Float: case MTLPixelFormatRG16Unorm:
+        case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Sint: return 10;
+        case MTLPixelFormatR32Float: case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: return 11;
+        case MTLPixelFormatR16Float: case MTLPixelFormatR16Unorm:
+        case MTLPixelFormatR16Uint: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Sint: return 12;
+        case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Uint:
+        case MTLPixelFormatR8Snorm: case MTLPixelFormatR8Sint: return 13;
+        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Uint:
+        case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Sint: return 14;
+        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint: return 15;
+        default: return 0;
+    }
+}
+
 static MTLPixelFormat dxgi_compat_view_fmt(MTLPixelFormat base, uint32_t view_dxgi_fmt) {
     if (!view_dxgi_fmt) return MTLPixelFormatInvalid;
     MTLPixelFormat want = dxgi_to_mtl_pixel(view_dxgi_fmt);
     if (want == base || want == MTLPixelFormatInvalid) return MTLPixelFormatInvalid;
-    if ((base == MTLPixelFormatRGBA8Unorm && want == MTLPixelFormatRGBA8Unorm_sRGB) ||
-        (base == MTLPixelFormatRGBA8Unorm_sRGB && want == MTLPixelFormatRGBA8Unorm) ||
-        (base == MTLPixelFormatBGRA8Unorm && want == MTLPixelFormatBGRA8Unorm_sRGB) ||
-        (base == MTLPixelFormatBGRA8Unorm_sRGB && want == MTLPixelFormatBGRA8Unorm) ||
-        (base == MTLPixelFormatR32Float && (want == MTLPixelFormatR32Uint || want == MTLPixelFormatR32Sint))) {
-        return want;
-    }
-    return MTLPixelFormatInvalid;
+    int fam = mtl_fmt_family(base);
+    return (fam && fam == mtl_fmt_family(want)) ? want : MTLPixelFormatInvalid;
 }
 
 static id<MTLTexture> rtv_mtl_tex(D3D11RTVObj *rtv) {
     return (rtv && rtv->mtl_view) ? rtv->mtl_view : (rtv && rtv->tex ? rtv->tex->mtl_tex : nil);
 }
-/* Number of slices a layered pass can reach through the view, 0 when it has a single one. */
-static NSUInteger rtv_layers(D3D11RTVObj *rtv) {
-    id<MTLTexture> t = rtv_mtl_tex(rtv);
+static NSUInteger tex_layers(id<MTLTexture> t) {
     NSUInteger n = 0;
-    if (!t || rtv->one_plane) return 0;
+    if (!t) return 0;
     switch (t.textureType) {
         case MTLTextureType3D:        n = t.depth; break;
         case MTLTextureType2DArray:   n = t.arrayLength; break;
@@ -1211,6 +1249,10 @@ static NSUInteger rtv_layers(D3D11RTVObj *rtv) {
         default: break;
     }
     return n > 1 ? n : 0;
+}
+/* Number of slices a layered pass can reach through the view, 0 when it has a single one. */
+static NSUInteger rtv_layers(D3D11RTVObj *rtv) {
+    return (!rtv || rtv->one_plane) ? 0 : tex_layers(rtv_mtl_tex(rtv));
 }
 static MTLPixelFormat rtv_mtl_fmt(D3D11RTVObj *rtv) {
     return rtv ? (rtv->mtl_fmt ? rtv->mtl_fmt : (rtv->tex ? rtv->tex->mtl_fmt : MTLPixelFormatInvalid)) : MTLPixelFormatInvalid;
@@ -1458,8 +1500,8 @@ static void dev_CreateShaderResourceView(CPU64 *c, void *ud) {
             if (srv->buf->structure_stride)
                 srv->desc.subresources[1] = srv->buf->byte_width / srv->buf->structure_stride;
         }
-        if (srv->desc.format && (srv->desc.dimension == D3D11_SRV_DIMENSION_BUFFER ||
-                                srv->desc.dimension == D3D11_SRV_DIMENSION_BUFFEREX)) {
+        if (srv->desc.dimension == D3D11_SRV_DIMENSION_BUFFER ||
+            srv->desc.dimension == D3D11_SRV_DIMENSION_BUFFEREX) {
             srv->buf_dxgi_fmt   = srv->desc.format;
             srv->buf_first_elem = srv->desc.subresources[0];
             srv->buf_num_elems  = srv->desc.subresources[1];
@@ -1498,10 +1540,15 @@ static void dev_CreateUnorderedAccessView(CPU64 *c, void *ud) {
         if (desc_va) {
             uint32_t fmt = R32(desc_va + 0);
             uint32_t dim = R32(desc_va + 4);
-            if (fmt != 0 && dim == 1) {
+            if (dim == 1) {
+                uav->desc.format = fmt;
+                uav->desc.dimension = dim;
+                uav->desc.subresources[0] = R32(desc_va + 8);
+                uav->desc.subresources[1] = R32(desc_va + 12);
+                uav->desc.subresources[2] = R32(desc_va + 16);
                 uav->buf_dxgi_fmt   = fmt;
-                uav->buf_first_elem = R32(desc_va + 8);
-                uav->buf_num_elems  = R32(desc_va + 12);
+                uav->buf_first_elem = uav->desc.subresources[0];
+                uav->buf_num_elems  = uav->desc.subresources[1];
             }
         }
     }
@@ -1600,6 +1647,17 @@ static id<MTLTexture> srv_tex_view_ex(D3D11SRVObj *srv, uint8_t want_dim, int is
 static id<MTLTexture> srv_tex_view(D3D11SRVObj *srv, uint8_t want_dim) {
     return srv_tex_view_ex(srv, want_dim, 0);
 }
+static NSUInteger srv_buf_byte_offset(const D3D11SRVObj *v) {
+    if (!v || !v->buf || !v->buf_first_elem) return 0;
+    int is_raw = (v->desc.dimension == D3D11_SRV_DIMENSION_BUFFEREX || v->base.kind == COM_UAV) &&
+                 (v->desc.subresources[2] & 1U);
+    NSUInteger elem_sz = v->buf->structure_stride ? v->buf->structure_stride
+                       : (is_raw ? 4U : (v->buf_dxgi_fmt ? dxgi_bpp(v->buf_dxgi_fmt) : 4U));
+    if (elem_sz == 0) elem_sz = 4U;
+    NSUInteger off = (NSUInteger)v->buf_first_elem * elem_sz;
+    return (off < v->buf->byte_width && (off & 3U) == 0) ? off : 0;
+}
+
 static id<MTLTexture> srv_get_texbuf(D3D11DeviceObj *dev, D3D11SRVObj *srv) {
     if (!dev || !srv || !srv->buf || !srv->buf->mtl_buf || !srv->buf_dxgi_fmt) return nil;
     uint32_t slot = srv->buf->ring_idx & 3U;
@@ -2389,7 +2447,9 @@ static void ctx_ClearState(CPU64 *c, void *ud) {
     memset(ctx->vs_samplers, 0, sizeof(ctx->vs_samplers));
     memset(ctx->ps_samplers, 0, sizeof(ctx->ps_samplers));
     memset(ctx->cs_samplers, 0, sizeof(ctx->cs_samplers));
-    ctx->blend_state = NULL; ctx->has_blend_factor = 0;
+    ctx->blend_state = NULL;
+    ctx->blend_factor[0] = ctx->blend_factor[1] = ctx->blend_factor[2] = ctx->blend_factor[3] = 1.0f;
+    ctx->has_blend_factor = 0;
     ctx->ds_state = NULL; ctx->stencil_ref = 0;
     ctx->rs_state = NULL;
     ctx->topology = 0;
@@ -2426,6 +2486,7 @@ static void ctx_ClearDepthStencilView(CPU64 *c, void *ud) {
             rpd.stencilAttachment.clearStencil = stencil;
         }
         if (flags & 3) {
+            rpd.renderTargetArrayLength = tex_layers(dt_tex);
             id<MTLCommandBuffer> cb = ctx_ensure_cb(ctx);
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
             [enc endEncoding];
@@ -2666,17 +2727,24 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
         if (ctx->vs->info.vs_writes_layer)
             layer_mode = prim == MTLPrimitiveTypePoint ? 4 : (prim == MTLPrimitiveTypeLine || prim == MTLPrimitiveTypeLineStrip ? 3 : 2);
         NSUInteger layers = 0;
+        int have_layers = 0;
         for (int i = 0; layer_mode && i < nrt; i++) {
             if (!rts[i]) continue;
             NSUInteger n = rtv_layers(ctx->rtvs[i]);
-            if (i == 0 || n < layers) layers = n;
+            if (!have_layers || n < layers) { layers = n; have_layers = 1; }
         }
+        if (layer_mode && dt) {
+            NSUInteger n = tex_layers(dsv_mtl_tex(ctx->dsv));
+            if (!have_layers || n < layers) layers = n;
+        }
+        uint16_t vb_present = 0;
+        for (uint32_t sl = 0; sl < 16; sl++) if (ctx->vbs[sl] != NULL) vb_present |= (uint16_t)(1U << sl);
         id<MTLRenderPipelineState> pso = nil;
         for (int i = 0; i < ctx->dev->pso_count; i++) {
             PsoCacheEntry *e = &ctx->dev->pso_cache[i];
             if (e->vs == ctx->vs && e->ps == ctx->ps && e->layout == ctx->layout &&
                 e->blend == ctx->blend_state && e->num_rts == nrt && e->depth_fmt == dfmt &&
-                e->layer_mode == layer_mode &&
+                e->layer_mode == layer_mode && e->vb_present == vb_present &&
                 memcmp(e->color_fmts, cfmts, sizeof(cfmts)) == 0 &&
                 memcmp(e->vb_strides, ctx->vb_strides, sizeof(e->vb_strides)) == 0) {
                 pso = e->pso;
@@ -2801,6 +2869,7 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
                 e->vs = ctx->vs; e->ps = ctx->ps; e->layout = ctx->layout; e->blend = ctx->blend_state;
                 e->num_rts = nrt; memcpy(e->color_fmts, cfmts, sizeof(cfmts)); e->depth_fmt = dfmt;
                 e->layer_mode = layer_mode;
+                e->vb_present = vb_present;
                 memcpy(e->vb_strides, ctx->vb_strides, sizeof(e->vb_strides)); e->pso = pso;
             }
         }
@@ -2871,10 +2940,8 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
                 [enc setStencilReferenceValue:0];
             }
         }
-        if (ctx->has_blend_factor) {
-            [enc setBlendColorRed:ctx->blend_factor[0] green:ctx->blend_factor[1]
-                             blue:ctx->blend_factor[2] alpha:ctx->blend_factor[3]];
-        }
+        [enc setBlendColorRed:ctx->blend_factor[0] green:ctx->blend_factor[1]
+                         blue:ctx->blend_factor[2] alpha:ctx->blend_factor[3]];
         if (ctx->rs_state) {
             MTLCullMode cm = (ctx->rs_state->cull_mode == 2) ? MTLCullModeFront
                            : (ctx->rs_state->cull_mode == 3) ? MTLCullModeBack : MTLCullModeNone;
@@ -2940,21 +3007,21 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             uint8_t r = ctx->ps->info.uav_buf_reg[j];
             NSUInteger sl = ctx->ps->info.uav_buf_slot[j];
             D3D11SRVObj *u = (r < 8) ? ctx->ps_uavs[r] : NULL;
-            if (u && u->buf && u->buf->mtl_buf) [enc setFragmentBuffer:u->buf->mtl_buf offset:0 atIndex:sl];
+            if (u && u->buf && u->buf->mtl_buf) [enc setFragmentBuffer:u->buf->mtl_buf offset:srv_buf_byte_offset(u) atIndex:sl];
             else if (ctx->dev->zero_vb) [enc setFragmentBuffer:ctx->dev->zero_vb offset:0 atIndex:sl];
         }
         for (uint32_t j = 0; ctx->ps && j < ctx->ps->info.srv_buf_n; j++) {
             uint8_t r = ctx->ps->info.srv_buf_reg[j];
             NSUInteger sl = ctx->ps->info.srv_buf_slot[j];
             D3D11SRVObj *s = (r < 32) ? ctx->ps_srvs[r] : NULL;
-            if (s && s->buf && s->buf->mtl_buf) [enc setFragmentBuffer:s->buf->mtl_buf offset:0 atIndex:sl];
+            if (s && s->buf && s->buf->mtl_buf) [enc setFragmentBuffer:s->buf->mtl_buf offset:srv_buf_byte_offset(s) atIndex:sl];
             else if (ctx->dev->zero_vb) [enc setFragmentBuffer:ctx->dev->zero_vb offset:0 atIndex:sl];
         }
         for (uint32_t j = 0; j < ctx->vs->info.srv_buf_n; j++) {
             uint8_t r = ctx->vs->info.srv_buf_reg[j];
             NSUInteger sl = ctx->vs->info.srv_buf_slot[j];
             D3D11SRVObj *s = (r < 32) ? ctx->vs_srvs[r] : NULL;
-            if (s && s->buf && s->buf->mtl_buf) [enc setVertexBuffer:s->buf->mtl_buf offset:0 atIndex:sl];
+            if (s && s->buf && s->buf->mtl_buf) [enc setVertexBuffer:s->buf->mtl_buf offset:srv_buf_byte_offset(s) atIndex:sl];
             else if (ctx->dev->zero_vb) [enc setVertexBuffer:ctx->dev->zero_vb offset:0 atIndex:sl];
         }
         for (int i = 0; i < 32; i++) {
@@ -3156,14 +3223,14 @@ static void ctx_dispatch_common(D3D11ContextObj *ctx, uint32_t gx, uint32_t gy, 
             uint8_t r = ctx->cs->info.uav_buf_reg[j];
             NSUInteger sl = ctx->cs->info.uav_buf_slot[j];
             D3D11SRVObj *u = (r < 8) ? ctx->cs_uavs[r] : NULL;
-            if (u && u->buf && u->buf->mtl_buf) [cenc setBuffer:u->buf->mtl_buf offset:0 atIndex:sl];
+            if (u && u->buf && u->buf->mtl_buf) [cenc setBuffer:u->buf->mtl_buf offset:srv_buf_byte_offset(u) atIndex:sl];
             else if (ctx->dev->zero_vb) [cenc setBuffer:ctx->dev->zero_vb offset:0 atIndex:sl];
         }
         for (uint32_t j = 0; j < ctx->cs->info.srv_buf_n; j++) {
             uint8_t r = ctx->cs->info.srv_buf_reg[j];
             NSUInteger sl = ctx->cs->info.srv_buf_slot[j];
             D3D11SRVObj *s = (r < 32) ? ctx->cs_srvs[r] : NULL;
-            if (s && s->buf && s->buf->mtl_buf) [cenc setBuffer:s->buf->mtl_buf offset:0 atIndex:sl];
+            if (s && s->buf && s->buf->mtl_buf) [cenc setBuffer:s->buf->mtl_buf offset:srv_buf_byte_offset(s) atIndex:sl];
             else if (ctx->dev->zero_vb) [cenc setBuffer:ctx->dev->zero_vb offset:0 atIndex:sl];
         }
         for (uint32_t j = 0; j < ctx->cs->info.cb_buf_n; j++) {
@@ -3702,10 +3769,14 @@ static void sc_SetFullscreenState(CPU64 *c, void *ud) {
         if (getenv("ELF64_IO_LOG"))
             fprintf(stderr, "[d3d11_metal] SetFullscreenState fs=%d\n", fs);
         if (sc->sdl_win && !getenv("ELF64_HEADLESS")) {
-            if (fs && sc->hwnd) win32_clear_borderless_fs(sc->hwnd);
-            SDL_SetWindowFullscreen(sc->sdl_win, fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-            if (!fs) win32_fit_window_size(sc->sdl_win, (int)sc->width, (int)sc->height);
-            if (sc->metal_layer) sc->metal_layer.drawableSize = CGSizeMake(sc->width, sc->height);
+            void (^apply)(void) = ^{
+                if (fs && sc->hwnd) win32_clear_borderless_fs(sc->hwnd);
+                SDL_SetWindowFullscreen(sc->sdl_win, fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                if (!fs) win32_fit_window_size(sc->sdl_win, (int)sc->width, (int)sc->height);
+                if (sc->metal_layer) sc->metal_layer.drawableSize = CGSizeMake(sc->width, sc->height);
+            };
+            if ([NSThread isMainThread]) apply();
+            else dispatch_async(dispatch_get_main_queue(), apply);
         }
     }
     c->rax = S_OK_HR;
@@ -3767,8 +3838,12 @@ static void sc_ResizeTarget(CPU64 *c, void *ud) {
         if (getenv("ELF64_IO_LOG"))
             fprintf(stderr, "[d3d11_metal] ResizeTarget %ux%u\n", w, h);
         if (sc->sdl_win && !sc->is_fullscreen && w >= 320 && h >= 200 && w <= 8192 && h <= 8192) {
-            win32_fit_window_size(sc->sdl_win, (int)w, (int)h);
-            if (sc->metal_layer) sc->metal_layer.drawableSize = CGSizeMake(sc->width, sc->height);
+            void (^apply)(void) = ^{
+                if (sc->sdl_win && !sc->is_fullscreen) win32_fit_window_size(sc->sdl_win, (int)w, (int)h);
+                if (sc->metal_layer) sc->metal_layer.drawableSize = CGSizeMake(sc->width, sc->height);
+            };
+            if ([NSThread isMainThread]) apply();
+            else dispatch_async(dispatch_get_main_queue(), apply);
         }
     }
     c->rax = S_OK_HR;
@@ -4179,8 +4254,7 @@ static void adapter_EnumOutputs(CPU64 *c, void *ud) {
     W64(out_va, (uint64_t)(uintptr_t)o);
     c->rax = S_OK_HR;
 }
-static void sc_attach_window(DXGISwapChainObj *sc) {
-    if (!sc || !sc->dev) return;
+static void sc_attach_window_main(DXGISwapChainObj *sc) {
     uint32_t w = sc->width, h = sc->height;
     if (sc->hwnd) win32_set_hwnd_size(sc->hwnd, (int)w, (int)h);
     SDL_Window *win = win32_hwnd_to_sdl(sc->hwnd);
@@ -4213,6 +4287,13 @@ static void sc_attach_window(DXGISwapChainObj *sc) {
             sc->metal_layer.drawableSize = CGSizeMake(w, h);
         }
     }
+}
+
+static void sc_attach_window(DXGISwapChainObj *sc) {
+    if (!sc || !sc->dev) return;
+    if ([NSThread isMainThread]) sc_attach_window_main(sc);
+    else if (!getenv("ELF64_HEADLESS")) dispatch_sync(dispatch_get_main_queue(), ^{ sc_attach_window_main(sc); }); /* called unlocked */
+    else if (sc->hwnd) win32_set_hwnd_size(sc->hwnd, (int)sc->width, (int)sc->height);
 }
 
 static void factory_CreateSwapChain(CPU64 *c, void *ud) {
@@ -4318,6 +4399,14 @@ static void factory_CreateSwapChainForHwnd(CPU64 *c, void *ud) {
     uint32_t h = desc_va ? R32(desc_va + 4) : 720;
     uint32_t fmt = desc_va ? R32(desc_va + 8) : 28;
     uint32_t buf_cnt = desc_va ? R32(desc_va + 28) : 2;
+    if ((w == 0 || h == 0) && hwnd) {
+        int hw = 1280, hh = 720;
+        win32_get_hwnd_size(hwnd, &hw, &hh);
+        if (w == 0) w = hw > 0 ? (uint32_t)hw : 1280;
+        if (h == 0) h = hh > 0 ? (uint32_t)hh : 720;
+    }
+    if (w == 0) w = 1280;
+    if (h == 0) h = 720;
     if (d3d12_try_create_swapchain(p_dev, hwnd, w, h, fmt, buf_cnt, pp_sc)) {
         c->rax = S_OK_HR;
         return;
@@ -4389,6 +4478,19 @@ static void com_stub_notimpl(CPU64 *c, void *ud) {
     if (idx < 64 && !(seen & (1ULL << idx))) { seen |= 1ULL << idx; fprintf(stderr, "[dev-NOTIMPL] slot=%zu\n", idx); }
     c->rax = 0x80004001ULL; /* E_NOTIMPL */
 }
+static void dev_notimpl_out1(CPU64 *c, void *ud) { (void)ud; if (c->rdx) W64(c->rdx, 0); c->rax = 0x80004001ULL; }
+static void dev_notimpl_out2(CPU64 *c, void *ud) { (void)ud; if (c->r8)  W64(c->r8,  0); c->rax = 0x80004001ULL; }
+static void dev_notimpl_out3(CPU64 *c, void *ud) { (void)ud; if (c->r9)  W64(c->r9,  0); c->rax = 0x80004001ULL; }
+static void ctx_GetDevice(CPU64 *c, void *ud) {
+    (void)ud;
+    D3D11ContextObj *ctx = (D3D11ContextObj *)(uintptr_t)c->rcx;
+    if (ctx && ctx->dev && c->rdx) {
+        com_addref_obj(&ctx->dev->base);
+        W64(c->rdx, (uint64_t)(uintptr_t)ctx->dev);
+    } else if (c->rdx) {
+        W64(c->rdx, 0);
+    }
+}
 static void init_d3d11_vtables(void) {
     if (g_vt_ready) return;
     uint64_t t_qi   = rt_alloc_dynamic_thunk("IUnknown::QueryInterface", com_QueryInterface, NULL);
@@ -4442,6 +4544,7 @@ static void init_d3d11_vtables(void) {
     g_vt_device[16] = rt_alloc_dynamic_thunk("ID3D11Device::CreateHullShader", dev_CreateGenericShader, NULL);
     g_vt_device[17] = rt_alloc_dynamic_thunk("ID3D11Device::CreateDomainShader", dev_CreateGenericShader, NULL);
     g_vt_device[18] = rt_alloc_dynamic_thunk("ID3D11Device::CreateComputeShader", dev_CreateComputeShader, NULL);
+    g_vt_device[19] = rt_alloc_dynamic_thunk("ID3D11Device::CreateClassLinkage", dev_notimpl_out1, NULL);
     g_vt_device[20] = rt_alloc_dynamic_thunk("ID3D11Device::CreateBlendState", dev_CreateBlendState, NULL);
     g_vt_device[21] = rt_alloc_dynamic_thunk("ID3D11Device::CreateDepthStencilState", dev_CreateDepthStencilState, NULL);
     g_vt_device[22] = rt_alloc_dynamic_thunk("ID3D11Device::CreateRasterizerState", dev_CreateRasterizerState, NULL);
@@ -4449,6 +4552,8 @@ static void init_d3d11_vtables(void) {
     g_vt_device[24] = rt_alloc_dynamic_thunk("ID3D11Device::CreateQuery", dev_CreateGenericState, NULL);
     g_vt_device[25] = rt_alloc_dynamic_thunk("ID3D11Device::CreatePredicate", dev_CreateGenericState, NULL);
     g_vt_device[26] = rt_alloc_dynamic_thunk("ID3D11Device::CreateCounter", dev_CreateGenericState, NULL);
+    g_vt_device[27] = rt_alloc_dynamic_thunk("ID3D11Device::CreateDeferredContext", dev_notimpl_out2, NULL);
+    g_vt_device[28] = rt_alloc_dynamic_thunk("ID3D11Device::OpenSharedResource", dev_notimpl_out3, NULL);
     g_vt_device[29] = rt_alloc_dynamic_thunk("ID3D11Device::CheckFormatSupport", dev_CheckFormatSupport, NULL);
     g_vt_device[30] = rt_alloc_dynamic_thunk("ID3D11Device::CheckMultisampleQualityLevels", dev_CheckMultisampleQualityLevels, NULL);
     g_vt_device[33] = rt_alloc_dynamic_thunk("ID3D11Device::CheckFeatureSupport", dev_CheckFeatureSupport, NULL);
@@ -4464,6 +4569,7 @@ static void init_d3d11_vtables(void) {
     g_vt_device[61] = rt_alloc_dynamic_thunk("ID3D11Device3::GetImmediateContext3", dev_GetImmediateContext, NULL);
 
     /* ID3D11DeviceContext slots */
+    g_vt_context[3]  = rt_alloc_dynamic_thunk("ID3D11DeviceContext::GetDevice", ctx_GetDevice, NULL);
     g_vt_context[7]  = rt_alloc_dynamic_thunk("ID3D11DeviceContext::VSSetConstantBuffers", ctx_VSSetConstantBuffers, NULL);
     g_vt_context[8]  = rt_alloc_dynamic_thunk("ID3D11DeviceContext::PSSetShaderResources", ctx_PSSetShaderResources, NULL);
     g_vt_context[9]  = rt_alloc_dynamic_thunk("ID3D11DeviceContext::PSSetShader", ctx_PSSetShader, NULL);
@@ -4512,6 +4618,7 @@ static void init_d3d11_vtables(void) {
     g_vt_context[89] = rt_alloc_dynamic_thunk("ID3D11DeviceContext::OMGetRenderTargets", ctx_OMGetRenderTargets, NULL);
     g_vt_context[110]= rt_alloc_dynamic_thunk("ID3D11DeviceContext::ClearState", ctx_ClearState, NULL);
     g_vt_context[111]= rt_alloc_dynamic_thunk("ID3D11DeviceContext::Flush", ctx_Flush, NULL);
+    g_vt_context[114]= rt_alloc_dynamic_thunk("ID3D11DeviceContext::FinishCommandList", dev_notimpl_out2, NULL);
 
     /* IDXGISwapChain / IDXGIAdapter / IDXGIOutput / IDXGIFactory slots */
     uint64_t t_get_parent = rt_alloc_dynamic_thunk("IDXGIObject::GetParent", dxgi_GetParentFactory, NULL);
@@ -4576,6 +4683,7 @@ static D3D11DeviceObj *create_device_internal(void) {
     ctx->base.kind = COM_CONTEXT;
     ctx->base.refcount = 1;
     ctx->dev = dev;
+    ctx->blend_factor[0] = ctx->blend_factor[1] = ctx->blend_factor[2] = ctx->blend_factor[3] = 1.0f;
     ctx->topology = 4; /* D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST */
     dev->imm_ctx = ctx;
     if (g_d3d11_ctx_count < 8) g_d3d11_ctxs[g_d3d11_ctx_count++] = ctx;
@@ -4618,40 +4726,11 @@ static void w_D3D11CreateDeviceAndSwapChain(CPU64 *c, void *ud) {
     sc->base.kind = COM_SWAPCHAIN;
     sc->base.refcount = 1;
     sc->dev = dev;
+    sc->hwnd = hwnd;
     sc->width = w;
     sc->height = h;
     sc->backbuffer = create_tex2d_internal(dev, w, h, fmt, 0, 1, 0);
-
-    SDL_Window *win = win32_hwnd_to_sdl(hwnd);
-    if (!win && !getenv("ELF64_HEADLESS")) {
-        if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_Init(SDL_INIT_VIDEO);
-        win = SDL_CreateWindow("x64-mac-recomp (Metal)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                               (int)w, (int)h, SDL_WINDOW_METAL | SDL_WINDOW_SHOWN);
-    }
-    if (win) {
-        sc->sdl_win = win;
-        win32_set_backbuffer_size((int)w, (int)h);
-        win32_fit_window_size(win, (int)w, (int)h);
-        if (!getenv("ELF64_HEADLESS")) {
-            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-            SDL_ShowWindow(win);
-            SDL_RaiseWindow(win);
-            [NSApp activateIgnoringOtherApps:YES];
-        }
-        if (g_shared_metal_win == win && g_shared_metal_view) {
-            sc->metal_view = g_shared_metal_view;
-        } else {
-            sc->metal_view = SDL_Metal_CreateView(win);
-            g_shared_metal_win = win;
-            g_shared_metal_view = sc->metal_view;
-        }
-        if (sc->metal_view) {
-            sc->metal_layer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(sc->metal_view);
-            sc->metal_layer.device = dev->mtl_dev;
-            sc->metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-            sc->metal_layer.drawableSize = CGSizeMake(w, h);
-        }
-    }
+    sc_attach_window(sc);
 
     if (pp_sc)  W64(pp_sc, (uint64_t)(uintptr_t)sc);
     if (pp_dev) W64(pp_dev, (uint64_t)(uintptr_t)dev);
