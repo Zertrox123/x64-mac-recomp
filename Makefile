@@ -72,7 +72,7 @@ test-v8: build
 		runtime/win32_64.c runtime/win32_seh.c runtime/win32_crt_extra.c runtime/win32_steam.c runtime/win32_eos.c runtime/win32_net.c \
 		runtime/win32_gdi.c runtime/win32_audio.c runtime/win32_godot.c runtime/win32_ucrt.c runtime/win32_compat.c runtime/win32_schannel.c runtime/hostfxr_dotnet64.c \
 		runtime/cairo_pango64.c runtime/v8_jsc64.c runtime/mono_bridge64.c \
-		runtime/dxbc_msl.c runtime/dxil_msl.c runtime/d3d11_metal.m runtime/d3d12_metal.m runtime/win32_native_mac64.m \
+		runtime/dxbc_msl.c runtime/dxil_msl.c runtime/d3dcompiler_reflect.c runtime/d3d11_metal.m runtime/d3d12_metal.m runtime/win32_native_mac64.m \
 		-L/opt/homebrew/lib -lSDL2 -Wl,-framework,Cocoa -framework Metal -framework QuartzCore \
 		-framework Foundation -framework CoreGraphics -framework CoreText -framework JavaScriptCore -framework Security -lm -lpthread -ldl $(LDFLAGS) -o build/test_v8_jsc
 	clang -O1 -shared -fPIC -std=gnu11 -Wall -Wextra $(CFLAGS) tests/mock_eossdk.c -o build/libmock_eossdk.dylib

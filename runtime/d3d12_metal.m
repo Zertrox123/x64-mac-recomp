@@ -3278,7 +3278,7 @@ void rt_register_d3d12_64(void) {
     rt_register_shim("D3DCreateBlob", w_D3DCreateBlob, NULL);
     rt_register_shim("D3DCompile", w_d3dcompiler_enotimpl, NULL);
     rt_register_shim("D3DCompile2", w_d3dcompiler_enotimpl, NULL);
-    rt_register_shim("D3DReflect", w_d3dcompiler_enotimpl, NULL);
+    rt_register_shim("D3DReflect", w_D3DReflect, NULL); /* d3dcompiler_reflect.c */
     rt_register_shim("D3DDisassemble", w_d3dcompiler_enotimpl, NULL);
     rt_register_shim("D3DStripShader", w_d3dcompiler_enotimpl, NULL);
 }
