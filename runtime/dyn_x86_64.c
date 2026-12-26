@@ -681,7 +681,11 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     if (op2 == 0x6E || op2 == 0x7E || op2 == 0xD6) { /* MOVD / MOVQ */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
         if (!tls_dyn_fetch_ok) return -1;
-        if (op2 == 0x6E) { /* MOVD/Q xmm, r/m */
+        if (op2 == 0x6E && !pfx66) { /* MMX MOVD/Q mm, r/m */
+            int w = (rex & 8) ? 64 : 32;
+            uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
+            c->mm[reg & 7] = (w == 64) ? v : (uint64_t)(uint32_t)v;
+        } else if (op2 == 0x6E) { /* MOVD/Q xmm, r/m */
             int w = (rex & 8) ? 64 : 32;
             uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
             c->xmm[reg].q[0] = (w == 64) ? v : (uint64_t)(uint32_t)v;
@@ -689,12 +693,17 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         } else if (op2 == 0x7E && pfxF3) { /* MOVQ xmm, xmm/m64 */
             c->xmm[reg].q[0] = is_reg ? c->xmm[rm_reg].q[0] : R64(ea);
             c->xmm[reg].q[1] = 0;
+        } else if (op2 == 0x7E && !pfx66) { /* MMX MOVD/Q r/m, mm */
+            int w = (rex & 8) ? 64 : 32;
+            dyn_write_rm(c, is_reg, rm_reg, ea, c->mm[reg & 7], w, has_rex);
         } else if (op2 == 0xD6 && pfx66) { /* MOVQ xmm/m64, xmm */
             if (is_reg) { c->xmm[rm_reg].q[0] = c->xmm[reg].q[0]; c->xmm[rm_reg].q[1] = 0; }
             else        W64(ea, c->xmm[reg].q[0]);
-        } else { /* MOVD/Q r/m, xmm */
+        } else if (op2 == 0x7E) { /* 66 0F 7E: MOVD/Q r/m, xmm */
             int w = (rex & 8) ? 64 : 32;
             dyn_write_rm(c, is_reg, rm_reg, ea, c->xmm[reg].q[0], w, has_rex);
+        } else {
+            return 0;
         }
         *p_pc = p + (uint64_t)mlen; return 1;
     }
@@ -782,22 +791,22 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
         if (!tls_dyn_fetch_ok) return -1;
         int w = (rex & 8) ? 64 : 32;
-        int64_t iv;
+        double dv;
         if (pfxF3) {
             float f;
             if (is_reg) f = c->xmm[rm_reg].f[0];
             else { uint32_t u = R32(ea); memcpy(&f, &u, 4); }
-            iv = (op2 == 0x2C) ? (int64_t)f : (int64_t)llrintf(f);
+            dv = (double)f;
         } else if (pfxF2) {
-            double d;
-            if (is_reg) d = c->xmm[rm_reg].df[0];
-            else { uint64_t u = R64(ea); memcpy(&d, &u, 8); }
-            iv = (op2 == 0x2C) ? (int64_t)d : (int64_t)llrint(d);
+            if (is_reg) dv = c->xmm[rm_reg].df[0];
+            else { uint64_t u = R64(ea); memcpy(&dv, &u, 8); }
         } else return 0;
+        int64_t iv = (w == 64) ? ((op2 == 0x2C) ? f_cvtt_i64(dv) : f_cvt_i64(dv))
+                               : (int64_t)((op2 == 0x2C) ? f_cvtt_i32(dv) : f_cvt_i32(dv));
         dyn_write_reg(c, reg, (uint64_t)iv, w, has_rex);
         *p_pc = p + (uint64_t)mlen; return 1;
     }
-    if (op2 == 0x5A) { /* CVTSS2SD / CVTSD2SS */
+    if (op2 == 0x5A) { /* CVTSS2SD / CVTSD2SS / CVTPS2PD / CVTPD2PS */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
         if (!tls_dyn_fetch_ok) return -1;
         if (pfxF3) {
@@ -810,7 +819,105 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
             if (is_reg) d = c->xmm[rm_reg].df[0];
             else { uint64_t u = R64(ea); memcpy(&d, &u, 8); }
             c->xmm[reg].f[0] = (float)d;
-        } else return 0;
+        } else if (pfx66) {
+            Xmm128 b = is_reg ? c->xmm[rm_reg] : R128(ea);
+            c->xmm[reg].f[0] = (float)b.df[0];
+            c->xmm[reg].f[1] = (float)b.df[1];
+            c->xmm[reg].q[1] = 0;
+        } else {
+            uint64_t q = is_reg ? c->xmm[rm_reg].q[0] : R64(ea);
+            float f0, f1;
+            memcpy(&f0, &q, 4);
+            memcpy(&f1, (const uint8_t *)&q + 4, 4);
+            c->xmm[reg].df[0] = (double)f0;
+            c->xmm[reg].df[1] = (double)f1;
+        }
+        *p_pc = p + (uint64_t)mlen; return 1;
+    }
+    if (op2 == 0x50 && !pfxF2 && !pfxF3) { /* MOVMSKPS / MOVMSKPD */
+        uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        (void)ea;
+        if (!tls_dyn_fetch_ok) return -1;
+        if (!is_reg) return 0;
+        uint32_t m = 0;
+        if (pfx66) {
+            m = (uint32_t)(((c->xmm[rm_reg].q[0] >> 63) & 1ULL) | (((c->xmm[rm_reg].q[1] >> 63) & 1ULL) << 1));
+        } else {
+            for (int i = 0; i < 4; i++) m |= ((c->xmm[rm_reg].d[i] >> 31) & 1U) << i;
+        }
+        dyn_write_reg(c, reg, m, (rex & 8) ? 64 : 32, has_rex);
+        *p_pc = p + (uint64_t)mlen; return 1;
+    }
+    if (op2 == 0xD7 && !pfxF2 && !pfxF3) { /* PMOVMSKB */
+        uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        (void)ea;
+        if (!tls_dyn_fetch_ok) return -1;
+        if (!is_reg) return 0;
+        uint32_t m = 0;
+        if (pfx66) {
+            for (int i = 0; i < 16; i++) m |= ((uint32_t)(c->xmm[rm_reg].b[i] >> 7)) << i;
+        } else {
+            for (int i = 0; i < 8; i++) m |= (uint32_t)(((c->mm[rm_reg & 7] >> (i * 8 + 7)) & 1ULL) << i);
+        }
+        dyn_write_reg(c, reg, m, (rex & 8) ? 64 : 32, has_rex);
+        *p_pc = p + (uint64_t)mlen; return 1;
+    }
+    if (op2 == 0xC6 && !pfxF2 && !pfxF3) { /* SHUFPS / SHUFPD */
+        uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 1, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
+        uint8_t imm = dyn_f8(p + (uint64_t)mlen);
+        if (!tls_dyn_fetch_ok) return -1;
+        Xmm128 a = c->xmm[reg], b = is_reg ? c->xmm[rm_reg] : R128(ea);
+        if (pfx66) {
+            c->xmm[reg].q[0] = a.q[imm & 1];
+            c->xmm[reg].q[1] = b.q[(imm >> 1) & 1];
+        } else {
+            c->xmm[reg].d[0] = a.d[imm & 3];
+            c->xmm[reg].d[1] = a.d[(imm >> 2) & 3];
+            c->xmm[reg].d[2] = b.d[(imm >> 4) & 3];
+            c->xmm[reg].d[3] = b.d[(imm >> 6) & 3];
+        }
+        *p_pc = p + (uint64_t)mlen + 1ULL; return 1;
+    }
+    if (op2 == 0x70 && (pfx66 || pfxF2 || pfxF3)) { /* PSHUFD / PSHUFLW / PSHUFHW */
+        uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 1, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
+        uint8_t imm = dyn_f8(p + (uint64_t)mlen);
+        if (!tls_dyn_fetch_ok) return -1;
+        Xmm128 b = is_reg ? c->xmm[rm_reg] : R128(ea);
+        if (pfx66) {
+            for (int i = 0; i < 4; i++) c->xmm[reg].d[i] = b.d[(imm >> (i * 2)) & 3];
+        } else if (pfxF2) {
+            for (int i = 0; i < 4; i++) c->xmm[reg].w[i] = b.w[(imm >> (i * 2)) & 3];
+            c->xmm[reg].q[1] = b.q[1];
+        } else {
+            c->xmm[reg].q[0] = b.q[0];
+            for (int i = 0; i < 4; i++) c->xmm[reg].w[4 + i] = b.w[4 + ((imm >> (i * 2)) & 3)];
+        }
+        *p_pc = p + (uint64_t)mlen + 1ULL; return 1;
+    }
+    if (op2 == 0x13 || op2 == 0x17) { /* MOVLPS/MOVLPD, MOVHPS/MOVHPD stores */
+        uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
+        if (is_reg || pfxF2 || pfxF3) return 0;
+        W64(ea, c->xmm[reg].q[(op2 == 0x17) ? 1 : 0]);
+        *p_pc = p + (uint64_t)mlen; return 1;
+    }
+    if (op2 == 0xAE) { /* LFENCE/MFENCE/SFENCE, LDMXCSR/STMXCSR, CLFLUSH */
+        uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
+        int sub = reg & 7;
+        if (is_reg) {
+            if (sub == 5) __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            else if (sub == 6) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            else if (sub == 7) __atomic_thread_fence(__ATOMIC_RELEASE);
+            else return 0;
+        } else {
+            if (sub == 2) c->mxcsr = R32(ea);
+            else if (sub == 3) W32(ea, c->mxcsr);
+            else if (sub == 7) __atomic_thread_fence(__ATOMIC_RELEASE);
+            else return 0;
+        }
         *p_pc = p + (uint64_t)mlen; return 1;
     }
     if (op2 == 0xC2) { /* CMPSS/SD/PS/PD */

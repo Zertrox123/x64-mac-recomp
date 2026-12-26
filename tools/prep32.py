@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import os
 import struct
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 IMAGE_FILE_MACHINE_I386 = 0x014C
 IMAGE_NT_OPTIONAL_HDR32_MAGIC = 0x010B
@@ -206,7 +206,12 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
         exports: Dict[str, int] = {}
         exp_rva, exp_sz = data_dirs[0]
         if exp_rva and exp_sz and exp_rva + 40 <= len(mem):
-            nfuncs, nnames, fn_rva, nm_rva, ord_rva = struct.unpack_from("<IIIII", mem, exp_rva + 20)
+            ord_base, nfuncs, nnames, fn_rva, nm_rva, ord_rva = struct.unpack_from("<IIIIII", mem, exp_rva + 16)
+            if fn_rva + nfuncs * 4 <= len(mem):
+                for oi in range(nfuncs):
+                    frva = struct.unpack_from("<I", mem, fn_rva + oi * 4)[0]
+                    if frva and not (exp_rva <= frva < exp_rva + exp_sz):
+                        exports.setdefault(f"#{ord_base + oi}", base + frva)
             for i in range(nnames):
                 if nm_rva + (i + 1) * 4 > len(mem) or ord_rva + (i + 1) * 2 > len(mem):
                     break
@@ -221,7 +226,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
                     if "@" in ename and not ename.startswith("?"):
                         head, tail = ename.rsplit("@", 1)
                         if tail.isdigit():
-                            exports.setdefault(head.lstrip("_"), base + frva)
+                            exports.setdefault(head.removeprefix("_"), base + frva)
 
         # TLS callbacks (PE32: 4-byte VA pointers at TLS dir + 12)
         tls_cbs: List[int] = []
@@ -258,39 +263,78 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
         if idx == 0:
             entry_addr = loaded[0]["entry"]
 
-    # Resolve 32-bit IAT/ILT imports across loaded modules + host thunks
-    exp_by_dll = {m["name"].lower(): m["exports"] for m in loaded}
+    # Resolve 32-bit standard and delay-load IAT/ILT imports across loaded modules + host thunks
+    exp_by_dll: Dict[str, Dict[str, int]] = {}
+    mod_key_by_alias: Dict[str, str] = {}
     for m in loaded:
-        imp_rva, imp_sz = m["data_dirs"][1]
+        dk = m["name"].lower()
+        exp_by_dll[dk] = m["exports"]
+        mod_key_by_alias[dk] = dk
+        if dk.endswith(".dll"):
+            exp_by_dll[dk[:-4]] = m["exports"]
+            mod_key_by_alias[dk[:-4]] = dk
+    guest_deps: Dict[str, List[str]] = {m["name"].lower(): [] for m in loaded}
+
+    for m in loaded:
         mem = m["mem"]
+        mkey = m["name"].lower()
+
+        def _patch_iat(dll: str, src_rva: int, iat_rva: int) -> None:
+            dk = dll.lower()
+            dep = mod_key_by_alias.get(dk) or (mod_key_by_alias.get(dk[:-4]) if dk.endswith(".dll") else None)
+            if dep and dep not in guest_deps[mkey]:
+                guest_deps[mkey].append(dep)
+            tbl = exp_by_dll.get(dk) or (exp_by_dll.get(dk[:-4]) if dk.endswith(".dll") else None) or {}
+            idx = 0
+            while src_rva + idx * 4 + 4 <= len(mem) and iat_rva + idx * 4 + 4 <= len(mem):
+                ent = struct.unpack_from("<I", mem, src_rva + idx * 4)[0]
+                if ent == 0:
+                    break
+                if ent & 0x80000000:
+                    sym = f"#{ent & 0xFFFF}"
+                else:
+                    sym = read_cstr(mem, (ent & 0x7FFFFFFF) + 2)
+                    if "@" in sym and not sym.startswith("?"):
+                        # Normalize Win32 stdcall decoration 'ExitProcess@4' -> 'ExitProcess'
+                        head, tail = sym.rsplit("@", 1)
+                        if tail.isdigit():
+                            sym = head.removeprefix("_")
+                target = tbl.get(sym)
+                if target is None:
+                    target = alloc_thunk(dll, sym)
+                struct.pack_into("<I", mem, iat_rva + idx * 4, target & 0xFFFFFFFF)
+                idx += 1
+
+        imp_rva, imp_sz = m["data_dirs"][1]
         if imp_rva and imp_sz:
             off = imp_rva
             while off + 20 <= len(mem):
                 ilt_rva, _ts, _fc, name_rva, iat_rva = struct.unpack_from("<IIIII", mem, off)
                 if ilt_rva == 0 and name_rva == 0 and iat_rva == 0:
                     break
-                dll = read_cstr(mem, name_rva)
-                src_rva = ilt_rva if ilt_rva else iat_rva
-                idx = 0
-                while src_rva + idx * 4 + 4 <= len(mem) and iat_rva + idx * 4 + 4 <= len(mem):
-                    ent = struct.unpack_from("<I", mem, src_rva + idx * 4)[0]
-                    if ent == 0:
-                        break
-                    if ent & 0x80000000:
-                        sym = f"#{ent & 0xFFFF}"
-                    else:
-                        sym = read_cstr(mem, (ent & 0x7FFFFFFF) + 2)
-                        if "@" in sym and not sym.startswith("?"):
-                            # Normalize Win32 stdcall decoration 'ExitProcess@4' -> 'ExitProcess'
-                            head, tail = sym.rsplit("@", 1)
-                            if tail.isdigit():
-                                sym = head.lstrip("_")
-                    target = exp_by_dll.get(dll.lower(), {}).get(sym)
-                    if target is None:
-                        target = alloc_thunk(dll, sym)
-                    struct.pack_into("<I", mem, iat_rva + idx * 4, target & 0xFFFFFFFF)
-                    idx += 1
+                _patch_iat(read_cstr(mem, name_rva), ilt_rva if ilt_rva else iat_rva, iat_rva)
                 off += 20
+
+        # Delay-load imports (data directory 13, IMAGE_DELAYLOAD_DESCRIPTOR = 32 bytes)
+        dimp_rva, dimp_sz = m["data_dirs"][13]
+        if dimp_rva and dimp_sz:
+            off = dimp_rva
+            orig_base = m["orig_base"]
+            while off + 32 <= len(mem):
+                attrs, name_rva, _mod_h, iat_rva, int_rva, _biat, _uiat, _ts = struct.unpack_from("<IIIIIIII", mem, off)
+                if name_rva == 0 and iat_rva == 0:
+                    break
+                if not (attrs & 1):
+                    if name_rva >= orig_base and iat_rva >= orig_base and int_rva >= orig_base:
+                        name_rva -= orig_base
+                        iat_rva -= orig_base
+                        int_rva -= orig_base
+                    else:
+                        off += 32
+                        continue
+                if int_rva and iat_rva:
+                    _patch_iat(read_cstr(mem, name_rva), int_rva, iat_rva)
+                off += 32
 
         img_path = os.path.join(out_dir, f"{m['name']}.img")
         with open(img_path, "wb") as f:
@@ -326,6 +370,23 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
             "exports": m["exports"],
         })
 
+    # Order DLL initializers topologically (imported guest DLLs run DllMain first).
+    dll_by_key = {d["name"].lower(): d for d in dll_inits}
+    ordered_dll_inits: List[dict] = []
+    visited: Set[str] = set()
+
+    def visit_dll(key: str) -> None:
+        if key in visited:
+            return
+        visited.add(key)
+        for dep in guest_deps.get(key, []):
+            visit_dll(dep)
+        if key in dll_by_key:
+            ordered_dll_inits.append(dll_by_key[key])
+
+    for m in loaded:
+        visit_dll(m["name"].lower())
+
     layout = {
         "arch": "x86",
         "format": "pe32",
@@ -341,7 +402,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
         "copy_relocs": [],
         "irelatives": [],
         "init_order": init_order,
-        "dll_inits": dll_inits,
+        "dll_inits": ordered_dll_inits,
     }
     with open(os.path.join(out_dir, "layout.json"), "w") as f:
         json.dump(layout, f, indent=2)

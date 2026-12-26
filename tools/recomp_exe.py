@@ -73,7 +73,7 @@ HOST_SHIMMED_DLLS: Set[str] = {
     "nvapi64.dll", "amd_ags_x64.dll", "atiadlxx.dll", "sl.interposer.dll",
     "gfsdk_aftermath_lib.x64.dll", "gfnruntimesdk.dll", "openxr_loader.dll",
     "openimagedenoise.dll", "eossdk-win64-shipping.dll",
-    "steam_api64.dll", "mono-2.0-bdwgc.dll", "mono-2.0-sgen.dll", "mono.dll",
+    "steam_api64.dll", "steam_api.dll", "mono-2.0-bdwgc.dll", "mono-2.0-sgen.dll", "mono.dll",
     "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll",
     "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
     "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
@@ -484,16 +484,21 @@ def analyze_exe(exe_path: str) -> ExePlan:
         sd = os.path.join(game_root, sub)
         if os.path.isdir(sd):
             scan_dirs.append(sd)
-    # Source mod DLLs live under <mod>/bin/{win64,x64}
+    # Source mod DLLs live under <mod>/bin/{win64,x64} (or <mod>/bin{,/x86,/win32} for PE32)
     for entry in sorted(os.listdir(game_root)):
-        for sub in (os.path.join(entry, "bin", "win64"), os.path.join(entry, "bin", "x64")):
+        subs = (
+            (os.path.join(entry, "bin"), os.path.join(entry, "bin", "x86"), os.path.join(entry, "bin", "win32"))
+            if plan.is_pe32
+            else (os.path.join(entry, "bin", "win64"), os.path.join(entry, "bin", "x64"))
+        )
+        for sub in subs:
             sd = os.path.join(game_root, sub)
             if os.path.isdir(sd):
                 scan_dirs.append(sd)
     if plan.is_unreal:
         for dp, _, fns in os.walk(game_root):
             rel_low = os.path.relpath(dp, game_root).replace("\\", "/").lower()
-            if "win32" in rel_low or ("x86" in rel_low and "x86_64" not in rel_low):
+            if "win32" in rel_low or ("x86" in rel_low and "x86_64" not in rel_low) or "cef3" in rel_low.split("/"):
                 continue
             if (
                 rel_low.startswith("engine/binaries/thirdparty/")
@@ -523,7 +528,7 @@ def analyze_exe(exe_path: str) -> ExePlan:
             low = fn.lower()
             if low == "steam_api64.dll":
                 plan.needs_steam_dylib = True
-            if is_host_shimmed_dll(fn) or low in seen_dlls:
+            if is_host_shimmed_dll(fn) or low in seen_dlls or low in ("libcef.dll", "chrome_elf.dll"):
                 continue
             full = os.path.join(d, fn)
             if not os.path.isfile(full):
@@ -927,8 +932,16 @@ def choose_build_params(pe_paths: List[str], shards: int, opt: str) -> Tuple[int
     return shards, opt
 
 
-def write_run_script(work_dir: str, out_bin: str, game_dir: str, dotnet_dir: Optional[str], dotnet_root: Optional[str]) -> str:
+def write_run_script(
+    work_dir: str,
+    out_bin: str,
+    game_dir: str,
+    dotnet_dir: Optional[str],
+    dotnet_root: Optional[str],
+    launch_subdir: str = "",
+) -> str:
     sh_path = os.path.join(work_dir, "run.sh")
+    cwd = os.path.join(game_dir, launch_subdir) if launch_subdir else game_dir
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
@@ -940,7 +953,7 @@ def write_run_script(work_dir: str, out_bin: str, game_dir: str, dotnet_dir: Opt
         lines.append(f"export DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(f'{dotnet_dir}:/opt/homebrew/lib')}")
     if dotnet_root:
         lines.append(f"export DOTNET_ROOT={shlex.quote(dotnet_root)}")
-    lines.append(f"cd {shlex.quote(game_dir)}")
+    lines.append(f"cd {shlex.quote(cwd)}")
     lines.append(f'exec {shlex.quote(out_bin)} "$@"')
     with open(sh_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -1233,7 +1246,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     # 3. Stage game files & extract .exe icon
     staged_game = stage_game_dir(plan, work_dir)
     icon_icns = args.icon or extract_exe_icon(plan.exe_path, work_dir)
-    run_sh = write_run_script(work_dir, out_bin, staged_game, dotnet_dir, dotnet_root)
+    run_sh = write_run_script(work_dir, out_bin, staged_game, dotnet_dir, dotnet_root, plan.launch_subdir)
     print(f"recomp_exe: native binary -> {out_bin}")
     print(f"recomp_exe: run script    -> {run_sh}")
 
@@ -1255,10 +1268,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
         extra_seeds: List[str] = []
         if plan.is_unity and plan.unity_backend == "Mono":
             for mp in (
+                os.environ.get("ELF64_MONO_DYLIB", ""),
                 "/opt/homebrew/opt/mono/lib/libmonosgen-2.0.dylib",
                 "/opt/homebrew/lib/libmonosgen-2.0.dylib",
+                "/usr/local/opt/mono/lib/libmonosgen-2.0.dylib",
             ):
-                if os.path.isfile(mp):
+                if mp and os.path.isfile(mp):
                     extra_seeds.append(mp)
                     break
         package_macos_app.package_app(

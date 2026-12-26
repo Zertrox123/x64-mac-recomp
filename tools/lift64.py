@@ -197,36 +197,47 @@ def _parse_capstone_line(line: str) -> Optional[Insn]:
     return Insn(addr, size, text, prefix, mnem, ops)
 
 
-_PRUNE_JT_DISP_RE = re.compile(
-    r"\[[^\]]*\+\s*(?:[248]\s*\*\s*[a-z0-9]+|[a-z0-9]+\s*\*\s*[248])\s*\+\s*(0x[0-9a-fA-F]+)\s*\]",
-    re.IGNORECASE,
-)
-_PRUNE_JT_TERMINATORS = frozenset(("int3", "ud2", "ret", "jmp"))
+_MEM_TOK_RE = re.compile(r"[+-]?[^+-]+")
+_JT_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
+_JT_SCALED_RE = re.compile(r"\b(?:[248]\s*\*\s*[a-z][a-z0-9]*|[a-z][a-z0-9]*\s*\*\s*[248])\b", re.IGNORECASE)
+_JT_TERMINATORS = frozenset(("int3", "ud2", "ret", "retf", "jmp"))
 
 
-def _prune_inline_jump_tables(funcs: List[LiftedFunc], base: int, is_pe: bool) -> List[LiftedFunc]:
-    """Cut functions at inline PE 32-bit RVA jump tables that another function references.
+def _jt_disp_from_op(op: str) -> Optional[int]:
+    """Extract additive hex displacement from a scaled-index jump-table memory operand."""
+    if "rip" in op:
+        return None
+    m = _JT_BRACKET_RE.search(op)
+    if not m or not _JT_SCALED_RE.search(m.group(1)):
+        return None
+    for tok in _MEM_TOK_RE.findall(m.group(1).replace(" ", "")):
+        sign, body = (tok[0], tok[1:]) if tok[0] in "+-" else ("+", tok)
+        if sign == "+" and body.lower().startswith("0x"):
+            return int(body, 16)
+    return None
 
-    build_funcs cuts a function at a table its own `mov r, [base + idx*4 + RVA]` names, but only
-    when the table lies inside that function. MSVC may place a switch table after a short stub that
-    follows an int3 (the stub becomes its own root), so the table belongs to a different function and
-    its bytes would be lifted as instructions of the stub. Collect every table address referenced
-    by a mov/movsxd/movzx with an indirect `jmp` within 5 instructions, then truncate the function
-    that covers each address, provided a terminator (ignoring nops) precedes the table."""
-    if not is_pe or not funcs:
+
+def _prune_inline_jump_tables(funcs: List[LiftedFunc], base: int, fmt: str) -> List[LiftedFunc]:
+    """Cut functions at inline PE jump tables referenced by any function in the batch.
+
+    For pe64, MSVC emits 32-bit RVA displacements (table VA = base + disp); for pe32,
+    displacements are raw VAs; Mach-O is skipped. Collects every table address referenced
+    by a mov/movsxd/movzx with an indirect `jmp` within 5 instructions, then truncates
+    the covering function provided a terminator (ignoring nops) precedes the table."""
+    if fmt not in ("pe64", "pe32") or not funcs:
         return funcs
     jt_vas: Set[int] = set()
     for fn in funcs:
         insns = fn.insns
         for i, ins in enumerate(insns):
-            if ins.mnemonic not in ("mov", "movsxd", "movzx") or len(ins.ops) != 2 or "rip" in ins.ops[1]:
+            if ins.mnemonic not in ("mov", "movsxd", "movzx") or len(ins.ops) != 2:
                 continue
-            m = _PRUNE_JT_DISP_RE.search(ins.ops[1])
-            if m and any(
+            disp = _jt_disp_from_op(ins.ops[1])
+            if disp is not None and any(
                 n.mnemonic == "jmp" and len(n.ops) == 1 and parse_imm(n.ops[0]) is None
                 for n in insns[i + 1 : i + 6]
             ):
-                jt_vas.add(base + int(m.group(1), 16))
+                jt_vas.add((base + disp) if fmt == "pe64" else disp)
     if not jt_vas:
         return funcs
     sorted_jts = sorted(jt_vas)
@@ -245,7 +256,7 @@ def _prune_inline_jump_tables(funcs: List[LiftedFunc], base: int, is_pe: bool) -
             prev = cut - 1
             while prev >= 0 and insns[prev].mnemonic == "nop":
                 prev -= 1
-            if prev >= 0 and insns[prev].mnemonic in _PRUNE_JT_TERMINATORS:
+            if prev >= 0 and insns[prev].mnemonic in _JT_TERMINATORS:
                 fn.insns = insns[:cut]
                 break
     return funcs
@@ -261,7 +272,9 @@ def disassemble_module(
     map_addr: int = 0,
     exec_ranges: Optional[List[List[int]]] = None,
     is_arch32: bool = False,
+    fmt: str = "",
 ) -> List[LiftedFunc]:
+    eff_fmt = fmt or ("pe64" if (is_pe and not is_arch32) else ("pe32" if (is_pe and is_arch32) else ""))
     # Try native Capstone binary decoder first (direct in-memory decode, zero objdump text parsing).
     try:
         import x86dec as _x86dec
@@ -578,10 +591,10 @@ def disassemble_module(
                     jt_va = pic_jt_by_lea[ins.addr]
                     if ins.next_addr <= jt_va < jt_cutoff:
                         jt_cutoff = jt_va
-                if is_pe and ins.mnemonic in ("mov", "movsxd", "movzx") and len(ins.ops) == 2 and "rip" not in ins.ops[1]:
-                    m_jt = re.search(r"\[[^\]]*\+[^\]]*\+\s*(0x[0-9a-fA-F]+)\s*\]", ins.ops[1])
-                    if m_jt:
-                        jt_va = base + int(m_jt.group(1), 16)
+                if eff_fmt in ("pe64", "pe32") and ins.mnemonic in ("mov", "movsxd", "movzx") and len(ins.ops) == 2:
+                    disp = _jt_disp_from_op(ins.ops[1])
+                    if disp is not None:
+                        jt_va = (base + disp) if eff_fmt == "pe64" else disp
                         if ins.next_addr <= jt_va < jt_cutoff:
                             jt_cutoff = jt_va
                 insns.append(ins)
@@ -641,7 +654,7 @@ def disassemble_module(
         if not added:
             break
         funcs = build_funcs(root_set, base_roots)
-    return _prune_inline_jump_tables(funcs, base, is_pe)
+    return _prune_inline_jump_tables(funcs, base, eff_fmt)
 
 
 def parse_imm(s: str) -> Optional[int]:
@@ -654,7 +667,6 @@ def parse_imm(s: str) -> Optional[int]:
         return None
 
 
-_MEM_TOK_RE = re.compile(r"[+-]?[^+-]+")
 _PROMOTE_GPRS = (
     "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp",
     "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
@@ -4084,7 +4096,9 @@ _UNITY_LIST_VER_INC_PATTERN = re.compile(
 _MODRM_REG_BASE = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi")
 
 
-def _unity_class_userdata_overrides(image: bytes, base: int) -> Dict[int, str]:
+def _unity_class_userdata_overrides(
+    image: bytes, base: int, exec_ranges: Optional[List[Tuple[int, int]]] = None
+) -> Dict[int, str]:
     """Route Unity's direct `*(klass + userdata_offset)` reads to the runtime's class -> type map.
 
     Upstream MonoClass has no userdata field, so mono_class_get_userdata_offset() returns 0. Follow
@@ -4098,43 +4112,56 @@ def _unity_class_userdata_overrides(image: bytes, base: int) -> Dict[int, str]:
     name = image.find(b"mono_class_get_userdata_offset\0")
     if name < 0:
         return {}
+    spans = (
+        [(max(0, int(lo) - base), min(len(image), int(hi) - base)) for lo, hi in exec_ranges if int(hi) > int(lo)]
+        if exec_ranges is not None
+        else [(0, len(image))]
+    )
     fn_ptrs: Set[int] = set()
-    for m in re.finditer(rb"\x48\x8d\x15(?=....)", image, re.DOTALL):
-        if target(m.end()) == name:
-            st = image.find(b"\x48\x89\x05", m.end(), m.end() + 0x40)
-            if st >= 0:
-                fn_ptrs.add(target(st + 3))
+    lea_pat = re.compile(rb"\x48\x8d\x15(?=....)", re.DOTALL)
+    call_pat = re.compile(rb"\xff\x15(?=....)", re.DOTALL)
+    movsxd_pat = re.compile(rb"[\x48\x4c]\x63[\x05\x0d\x15\x1d\x25\x2d\x35\x3d](?=....)", re.DOTALL)
+    for s_lo, s_hi in spans:
+        for m in lea_pat.finditer(image, s_lo, s_hi):
+            if target(m.end()) == name:
+                st = image.find(b"\x48\x89\x05", m.end(), min(s_hi, m.end() + 0x40))
+                if st >= 0:
+                    fn_ptrs.add(target(st + 3))
     offsets: Set[int] = set()
-    for m in re.finditer(rb"\xff\x15(?=....)", image, re.DOTALL):
-        if target(m.end()) in fn_ptrs:
-            st = image.find(b"\x89\x05", m.end() + 4, m.end() + 0x60)
-            if st >= 0:
-                offsets.add(target(st + 2))
+    for s_lo, s_hi in spans:
+        for m in call_pat.finditer(image, s_lo, s_hi):
+            if target(m.end()) in fn_ptrs:
+                st = image.find(b"\x89\x05", m.end() + 4, min(s_hi, m.end() + 0x60))
+                if st >= 0:
+                    offsets.add(target(st + 2))
     ov: Dict[int, str] = {}
-    for m in re.finditer(rb"[\x48\x4c]\x63[\x05\x0d\x15\x1d\x25\x2d\x35\x3d](?=....)", image, re.DOTALL):
-        if target(m.end()) not in offsets:
-            continue
-        off_reg = ((image[m.end() - 1] >> 3) & 7) | (8 if image[m.start()] & 4 else 0)
-        # mov r64, [base + index] with one of the two holding the offset
-        for ld in re.finditer(rb"[\x48-\x4f]\x8b[\x04\x0c\x14\x1c\x24\x2c\x34\x3c][\x00-\x3f]", image[m.end() + 4:m.end() + 36]):
-            rex, _, modrm, sib = ld.group()
-            idx = ((sib >> 3) & 7) | (8 if rex & 2 else 0)
-            bas = (sib & 7) | (8 if rex & 1 else 0)
-            if off_reg not in (idx, bas) or idx == 4 or (sib & 7) == 5:
+    for s_lo, s_hi in spans:
+        for m in movsxd_pat.finditer(image, s_lo, s_hi):
+            if target(m.end()) not in offsets:
                 continue
-            dst = ((modrm >> 3) & 7) | (8 if rex & 4 else 0)
-            klass = bas if off_reg == idx else idx
-            ov[base + m.end() + 4 + ld.start()] = f"SET64(c->{regs[dst]}, rt_mono_class_get_userdata(c->{regs[klass]}));"
-            break
-        else:
-            raise ValueError(f"Unity class userdata read at 0x{base + m.start():x} has an unknown shape")
+            off_reg = ((image[m.end() - 1] >> 3) & 7) | (8 if image[m.start()] & 4 else 0)
+            # mov r64, [base + index] with one of the two holding the offset
+            for ld in re.finditer(rb"[\x48-\x4f]\x8b[\x04\x0c\x14\x1c\x24\x2c\x34\x3c][\x00-\x3f]", image[m.end() + 4:min(s_hi, m.end() + 36)]):
+                rex, _, modrm, sib = ld.group()
+                idx = ((sib >> 3) & 7) | (8 if rex & 2 else 0)
+                bas = (sib & 7) | (8 if rex & 1 else 0)
+                if off_reg not in (idx, bas) or idx == 4 or (sib & 7) == 5:
+                    continue
+                dst = ((modrm >> 3) & 7) | (8 if rex & 4 else 0)
+                klass = bas if off_reg == idx else idx
+                ov[base + m.end() + 4 + ld.start()] = f"SET64(c->{regs[dst]}, rt_mono_class_get_userdata(c->{regs[klass]}));"
+                break
+            else:
+                print(f"lift64: warning: Unity class userdata read at 0x{base + m.start():x} has an unknown shape", file=sys.stderr)
     return ov
 
 
-def _unity_mono_overrides(image: bytes, base: int) -> Dict[int, str]:
+def _unity_mono_overrides(
+    image: bytes, base: int, exec_ranges: Optional[List[Tuple[int, int]]] = None
+) -> Dict[int, str]:
     """Rewrite Unity Windows Mono ABI assumptions for upstream ARM64 Mono 6.14."""
     ov: Dict[int, str] = {}
-    ov.update(_unity_class_userdata_overrides(image, base))
+    ov.update(_unity_class_userdata_overrides(image, base, exec_ranges))
     for m in _UNITY_LIST_UNPACK_PATTERN.finditer(image):
         cnt_ins = m.group(2)
         rex = cnt_ins[0] if len(cnt_ins) == 4 else 0
@@ -4336,14 +4363,14 @@ def _lea_rip_targets(insns: List[Insn]) -> Set[int]:
 
 
 def _lift_pe_chunk_worker(
-    task: Tuple[str, str, str, int, List[int], List[List[int]], List[int], bool, Set[int], Set[int], Set[int], Dict[int, str], int, bool, Set[int]]
+    task: Tuple[str, str, str, int, List[int], List[List[int]], List[int], bool, Set[int], Set[int], Set[int], Dict[int, str], int, bool, Set[int], str]
 ) -> Tuple[str, List[Tuple[int, int]], Set[int], Set[int], List[str]]:
     """Disassemble and emit one bounded exec-range chunk so huge PE64 DLLs stay within RAM."""
     (cpath, header, elf_path, base, croots, cexec, mod_eh_list, is_arch32,
-     mod_direct, unity_list_size_sites, unity_mono_ov, image_path, map_addr, is_pe, module_setjmps) = task
+     mod_direct, unity_list_size_sites, unity_mono_ov, image_path, map_addr, is_pe, module_setjmps, fmt) = task
     mfuncs = disassemble_module(
         elf_path, base, croots, is_pe=is_pe, vma_delta=0,
-        image_path=image_path, map_addr=map_addr, exec_ranges=cexec, is_arch32=is_arch32,
+        image_path=image_path, map_addr=map_addr, exec_ranges=cexec, is_arch32=is_arch32, fmt=fmt,
     )
     if not mfuncs:
         return "", [], set(), set(), []
@@ -4376,45 +4403,10 @@ def _lift_pe_chunk_worker(
                 ext_refs.add(int(eref.group(1), 16))
             # A function whose address is only taken from another chunk (codec dispatch tables,
             # callbacks) has no call site to discover it by; the caller drops non-code targets.
-            ext_refs |= _lea_rip_targets(fn.insns)
+            ext_refs |= {t for t in _lea_rip_targets(fn.insns) if (t & 0xF) == 0}
             f.write(code)
             f.write("\n\n")
     return os.path.abspath(cpath), func_meta, direct_refs, ext_refs, local_unimpl
-
-
-_PE_JT_DISP_RE = re.compile(
-    r"\[[^\]]*\+\s*(?:[248]\s*\*\s*[a-z0-9]+|[a-z0-9]+\s*\*\s*[248])\s*\+\s*(0x[0-9a-fA-F]+)\s*\]",
-    re.IGNORECASE,
-)
-_JT_TERMINATORS = ("int3", "ud2", "ret", "retf", "jmp")
-
-
-def _inline_jump_table_cut(insns: List[Insn], base: int) -> Optional[int]:
-    """Index at which a decoded PE function runs into its inline 32-bit RVA jump table, else None.
-
-    MSVC emits a switch's table in .text right after the function's last terminator and nop padding:
-    `mov r, [base + idx*4 + RVA]; add r, base; jmp r`. Decoding straight on turns the table into
-    instructions. The table is where the lookup says it is (base + RVA); everything from the
-    instruction that covers that address is data, provided a terminator (ignoring nops) precedes it."""
-    cut: Optional[int] = None
-    for i, ins in enumerate(insns):
-        if ins.mnemonic not in ("mov", "movsxd", "movzx") or len(ins.ops) != 2 or "rip" in ins.ops[1]:
-            continue
-        m = _PE_JT_DISP_RE.search(ins.ops[1])
-        if not m or not any(
-            n.mnemonic == "jmp" and len(n.ops) == 1 and parse_imm(n.ops[0]) is None for n in insns[i + 1 : i + 6]
-        ):
-            continue
-        jt_va = base + int(m.group(1), 16)
-        idx = next((k for k, n in enumerate(insns) if n.next_addr > jt_va), None)
-        if not idx:  # no instruction reaches the table, or the function starts on it
-            continue
-        prev = idx - 1
-        while prev >= 0 and insns[prev].mnemonic == "nop":
-            prev -= 1
-        if prev >= 0 and insns[prev].mnemonic in _JT_TERMINATORS and (cut is None or idx < cut):
-            cut = idx
-    return cut
 
 
 def _lift_missed_ext_shard(
@@ -4428,13 +4420,15 @@ def _lift_missed_ext_shard(
     u_ov: Dict[int, str],
     import_addrs: Set[int],
     seen_addrs: Set[int],
+    fmt: str = "",
 ) -> Tuple[str, List[Tuple[int, int]], Set[int], List[str]]:
     """Lift cross-chunk non-.pdata leaf call/tailcall targets missed by bounded PE chunks."""
-    import bisect
     import x86dec as _x86dec
+    eff_fmt = fmt or ("pe64" if (is_pe and not is_arch32) else ("pe32" if (is_pe and is_arch32) else ""))
+    mod_base = int(mod["base"])
     er = sorted((int(lo), int(hi)) for lo, hi in (mod.get("exec_ranges") or []) if hi > lo)
     all_roots = sorted({int(r) for r in (mod.get("code_roots") or [])} | set(missed))
-    map_addr = int(mod.get("map_addr", mod["base"]))
+    map_addr = int(mod.get("map_addr", mod_base))
     with open(mod["image_path"], "rb") as f:
         img = f.read()
     mod_eh = set(mod.get("eh_funcs", []))
@@ -4443,79 +4437,93 @@ def _lift_missed_ext_shard(
     func_meta: List[Tuple[int, int]] = []
     direct_refs: Set[int] = set()
     emitted: Set[int] = set()
+    batch_funcs: List[LiftedFunc] = []
     queue = sorted(set(missed))
     pending_idx = 0
+    while pending_idx < len(queue):
+        addr = queue[pending_idx]
+        pending_idx += 1
+        if addr in emitted or addr in seen_addrs or addr in import_addrs:
+            continue
+        hi_lim = 0
+        for lo, hi in er:
+            if lo <= addr < hi:
+                hi_lim = hi
+                break
+        if not hi_lim:
+            continue
+        ri = bisect.bisect_right(all_roots, addr)
+        stop = min(hi_lim, addr + 0x4000)
+        if ri < len(all_roots) and all_roots[ri] < stop:
+            stop = all_roots[ri]
+        off, end_off = addr - map_addr, stop - map_addr
+        if off < 0 or end_off <= off or end_off > len(img):
+            continue
+        raw_tsv = _x86dec.decode_raw(img[off:end_off], addr, is_arch32)
+        if not raw_tsv:
+            continue
+        insns: List[Insn] = []
+        for line in raw_tsv.splitlines():
+            ins = _parse_capstone_line(line)
+            if ins is not None:
+                insns.append(ins)
+        if not insns:
+            continue
+        fn = LiftedFunc(addr, f"sub_{addr:x}", insns)
+        _prune_inline_jump_tables([fn], mod_base, eff_fmt)
+        insns = fn.insns
+        # Trim cleanly at the first unreachable padding byte after a terminator unless jumped to.
+        fn_end = insns[-1].next_addr
+        max_tgt = addr
+        for k, ins in enumerate(insns):
+            if ins.ops and (ins.mnemonic == "jmp" or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)):
+                t = parse_imm(ins.ops[0])
+                if t is not None and addr <= t < fn_end and t > max_tgt:
+                    max_tgt = t
+            if ins.mnemonic in ("ret", "retf", "int3", "ud2") and ins.next_addr > max_tgt and (
+                k + 1 == len(insns) or insns[k + 1].mnemonic == "int3"
+            ):
+                if ins.mnemonic in ("ret", "ud2", "retf"):
+                    insns = insns[:k + 1]
+                    break
+                if k > 0:
+                    insns = insns[:k]
+                    break
+        if not insns:
+            continue
+        fn.insns = insns
+        emitted.add(addr)
+        batch_funcs.append(fn)
+        for ins in insns:
+            if ins.ops and (
+                ins.mnemonic in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
+                or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)
+            ):
+                t = parse_imm(ins.ops[0])
+                if t is not None and t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
+                    queue.append(t)
+        for t in _lea_rip_targets(insns):
+            if (t & 0xF) == 0 and t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
+                queue.append(t)
+        end_next = insns[-1].next_addr
+        if insns[-1].mnemonic not in ("ret", "retf", "jmp", "ud2", "hlt", "int3"):
+            if end_next not in emitted and end_next not in seen_addrs and end_next not in import_addrs and any(lo <= end_next < hi for lo, hi in er):
+                queue.append(end_next)
+    if not batch_funcs:
+        return "", [], set(), []
+    _prune_inline_jump_tables(batch_funcs, mod_base, eff_fmt)
     with open(cpath, "w") as out:
         out.write(header)
-        while pending_idx < len(queue):
-            addr = queue[pending_idx]
-            pending_idx += 1
-            if addr in emitted or addr in seen_addrs or addr in import_addrs:
+        for fn in batch_funcs:
+            if not fn.insns:
                 continue
-            hi_lim = 0
-            for lo, hi in er:
-                if lo <= addr < hi:
-                    hi_lim = hi
-                    break
-            if not hi_lim:
-                continue
-            ri = bisect.bisect_right(all_roots, addr)
-            stop = min(hi_lim, addr + 0x4000)
-            if ri < len(all_roots) and all_roots[ri] < stop:
-                stop = all_roots[ri]
-            off, end_off = addr - map_addr, stop - map_addr
-            if off < 0 or end_off <= off or end_off > len(img):
-                continue
-            raw_tsv = _x86dec.decode_raw(img[off:end_off], addr, is_arch32)
-            if not raw_tsv:
-                continue
-            insns: List[Insn] = []
-            for line in raw_tsv.splitlines():
-                ins = _parse_capstone_line(line)
-                if ins is None:
-                    continue
-                insns.append(ins)
-            if not insns:
-                continue
-            if is_pe:
-                jt_cut = _inline_jump_table_cut(insns, int(mod["base"]))
-                if jt_cut:
-                    insns = insns[:jt_cut]
-            # Trim cleanly at the first unreachable padding byte after a terminator unless jumped to.
-            fn_end = insns[-1].next_addr
-            max_tgt = addr
-            for k, ins in enumerate(insns):
-                if ins.ops and (ins.mnemonic == "jmp" or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)):
-                    t = parse_imm(ins.ops[0])
-                    if t is not None and addr <= t < fn_end and t > max_tgt:
-                        max_tgt = t
-                if ins.mnemonic in ("ret", "retf", "int3", "ud2") and ins.next_addr > max_tgt and (
-                    k + 1 == len(insns) or insns[k + 1].mnemonic == "int3"
-                ):
-                    if ins.mnemonic == "ret" or ins.mnemonic == "ud2" or ins.mnemonic == "retf":
-                        insns = insns[:k + 1]
-                        break
-                    if k > 0:
-                        insns = insns[:k]
-                        break
-            if not insns:
-                continue
-            fn = LiftedFunc(addr, f"sub_{addr:x}", insns)
-            emitted.add(addr)
             end_a = fn.insns[-1].next_addr if _func_has_ind_jmp(fn, is_arch32) else 0
-            func_meta.append((addr, end_a))
+            func_meta.append((fn.addr, end_a))
             code = emit_function_c(
                 fn, local_unimpl, setjmps, direct_addrs=set(), is_arch32=is_arch32,
                 eh_funcs=mod_eh, unity_list_size_sites=u_sites,
                 unity_mono_overrides=u_ov,
             )
-            for eref in _EXT_CALL_RE.finditer(code):
-                t = int(eref.group(1), 16)
-                if t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
-                    queue.append(t)
-            for t in _lea_rip_targets(insns):
-                if t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
-                    queue.append(t)
             for mref in _FN_REF_RE.finditer(code):
                 direct_refs.add(int(mref.group(1), 16))
             out.write(code)
@@ -4553,7 +4561,8 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
     with open(layout_path) as f:
         layout = json.load(f)
 
-    is_pe = layout.get("format") in ("pe64", "pe32", "macho32", "macho64")
+    layout_fmt = layout.get("format", "")
+    is_pe = layout_fmt in ("pe64", "pe32", "macho32", "macho64")
     is_win64 = layout.get("abi") in ("win64", "win32")
     is_arch32 = layout.get("arch") == "x86"
 
@@ -4574,7 +4583,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             with open(mod["image_path"], "rb") as image:
                 img_bytes = image.read()
             u_sites = _unity_list_size_sites(img_bytes, mod["map_addr"])
-            u_ov = _unity_mono_overrides(img_bytes, mod["map_addr"])
+            u_ov = _unity_mono_overrides(img_bytes, mod["map_addr"], mod.get("exec_ranges"))
             ov_vals = " ".join(u_ov.values())
             if u_sites or "rt_mono_list_size_address" in ov_vals:
                 mod_header += "uint64_t rt_mono_list_size_address(uint64_t object);\n"
@@ -4597,6 +4606,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             map_addr=mod.get("map_addr", mod["base"]),
             exec_ranges=mod.get("exec_ranges"),
             is_arch32=is_arch32,
+            fmt=layout_fmt,
         )
 
     mods = layout["modules"]
@@ -4647,7 +4657,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
                 chunk_tasks.append((
                     cpath, mod_header, mod["elf_path"], mod["base"], croots, cexec, mod_eh_list,
                     is_arch32, mod_direct, u_sites, u_ov, mod["image_path"],
-                    mod.get("map_addr", mod["base"]), is_pe, mod_setjmps,
+                    mod.get("map_addr", mod["base"]), is_pe, mod_setjmps, layout_fmt,
                 ))
         if _can_mp and len(chunk_tasks) > 1:
             workers = min(4, len(chunk_tasks), os.cpu_count() or 4)
@@ -4686,7 +4696,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             safe = re.sub(r"[^a-zA-Z0-9_]", "_", mod["name"])
             epath = os.path.join(out_dir, f"m{mi:02d}_{safe}_ext.c")
             spath, fmeta, drefs, sunimpl = _lift_missed_ext_shard(
-                mod, epath, mod_header, missed, is_arch32, is_pe, u_sites, u_ov, import_addrs, seen_addrs,
+                mod, epath, mod_header, missed, is_arch32, is_pe, u_sites, u_ov, import_addrs, seen_addrs, layout_fmt,
             )
             if not spath:
                 continue

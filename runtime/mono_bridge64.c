@@ -475,6 +475,7 @@ enum {
     IC_HFA4_F32 = 5, /* 16B (Color/Rect/Quat): 4 ARM64 FPRs <-> Win64 hidden ptr */
     IC_STRUCT16 = 6, /* Up to 16B: ARM64 GPRs <-> Win64 pointer */
     IC_STRUCTBG = 7, /* >16B non-HFA:   ARM64 ptr (xN / x8) <-> Win64 hidden ptr */
+    IC_HFA2_F64 = 8, /* 16B (double2):  2 ARM64 D-FPRs <-> Win64 hidden ptr */
 };
 typedef struct {
     uint8_t kind;
@@ -506,6 +507,42 @@ static __thread int     g_mono_fallback_init = 0;
 #define MONO_TYPE_R8        0x0D
 #define MONO_TYPE_VALUETYPE 0x11
 
+static int mono_hfa_collect(void *cls, int *elem_te, int *count, int depth) {
+    if (!cls || depth > 8) return 0;
+    typedef int (*TypeEnumFn)(void *);
+    typedef void *(*ClsFromTypeFn)(void *);
+    typedef void *(*ClsFieldsFn)(void *, void **);
+    typedef void *(*FldTypeFn)(void *);
+    typedef uint32_t (*FldFlagsFn)(void *);
+    TypeEnumFn type_enum = (TypeEnumFn)mono_sym("mono_type_get_type");
+    ClsFromTypeFn cls_from_t = (ClsFromTypeFn)mono_sym("mono_class_from_mono_type");
+    ClsFieldsFn get_flds = (ClsFieldsFn)mono_sym("mono_class_get_fields");
+    FldTypeFn fld_type = (FldTypeFn)mono_sym("mono_field_get_type");
+    FldFlagsFn fld_flags = (FldFlagsFn)mono_sym("mono_field_get_flags");
+    if (!type_enum || !get_flds || !fld_type || !fld_flags) return 0;
+    void *iter = NULL, *f = NULL;
+    int saw = 0;
+    while ((f = get_flds(cls, &iter)) != NULL) {
+        if (fld_flags(f) & 0x0010U) continue; /* skip static */
+        void *ft = fld_type(f);
+        if (!ft) return 0;
+        int te = type_enum(ft);
+        if (te == MONO_TYPE_R4 || te == MONO_TYPE_R8) {
+            if (*elem_te == 0) *elem_te = te;
+            else if (*elem_te != te) return 0;
+            (*count)++;
+            if (*count > 4) return 0;
+            saw = 1;
+        } else if (te == MONO_TYPE_VALUETYPE && cls_from_t) {
+            if (!mono_hfa_collect(cls_from_t(ft), elem_te, count, depth + 1)) return 0;
+            saw = 1;
+        } else {
+            return 0;
+        }
+    }
+    return saw;
+}
+
 static MonoIcallType mono_classify_type(void *pt) {
     const MonoIcallType pointer = { IC_INT, 8, 8, 8 };
     if (!pt) return pointer;
@@ -514,9 +551,6 @@ static MonoIcallType mono_classify_type(void *pt) {
     typedef int   (*TypeSizeFn)(void *, int *);
     typedef void *(*ClsFromTypeFn)(void *);
     typedef int   (*ClsIsEnumFn)(void *);
-    typedef void *(*ClsFieldsFn)(void *, void **);
-    typedef void *(*FldTypeFn)(void *);
-    typedef uint32_t (*FldFlagsFn)(void *);
     TypeEnumFn type_enum = (TypeEnumFn)mono_sym("mono_type_get_type");
     TypeByrefFn is_byref = (TypeByrefFn)mono_sym("mono_type_is_byref");
     if (!type_enum || (is_byref && is_byref(pt))) return pointer;
@@ -546,22 +580,16 @@ static MonoIcallType mono_classify_type(void *pt) {
         IC_STRUCT16, sz, (sz + 7) & ~7, align > 0 ? align : 8,
     };
 
-    /* Detect 2/3/4-float HFA structs (Vector2, Vector3, Vector4, Color, Quaternion, Rect). */
+    /* Detect 2/3/4-float or 2-double HFA structs (including nested value types). */
     if (cls && (sz == 8 || sz == 12 || sz == 16)) {
-        ClsFieldsFn get_flds = (ClsFieldsFn)mono_sym("mono_class_get_fields");
-        FldTypeFn fld_type = (FldTypeFn)mono_sym("mono_field_get_type");
-        FldFlagsFn fld_flags = (FldFlagsFn)mono_sym("mono_field_get_flags");
-        if (get_flds && fld_type && fld_flags) {
-            void *iter = NULL, *f = NULL;
-            int nf = 0, all_f32 = 1;
-            while ((f = get_flds(cls, &iter)) != NULL) {
-                if (fld_flags(f) & 0x0010U) continue; /* skip static */
-                void *ft = fld_type(f);
-                if (!ft || type_enum(ft) != MONO_TYPE_R4) { all_f32 = 0; break; }
-                nf++;
+        int elem_te = 0, nf = 0;
+        if (mono_hfa_collect(cls, &elem_te, &nf, 0)) {
+            if (elem_te == MONO_TYPE_R4 && nf >= 2 && nf <= 4 && sz == nf * 4) {
+                aggregate.kind = (uint8_t)(IC_HFA2_F32 + nf - 2);
+                return aggregate;
             }
-            if (all_f32 && nf == sz / 4) {
-                aggregate.kind = IC_HFA2_F32 + nf - 2;
+            if (elem_te == MONO_TYPE_R8 && nf == 2 && sz == 16) {
+                aggregate.kind = IC_HFA2_F64;
                 return aggregate;
             }
         }
@@ -748,7 +776,7 @@ static void mono_icall_find_sig(MonoIcallSlot *sl) {
     AsmForEachFn foreach_asm = (AsmForEachFn)mono_sym("mono_assembly_foreach");
     if (!foreach_asm) return;
 
-    /* mono_add_internal_call uses "Ns.Type::Method"; mono_method_desc_new expects single ':'. */
+    /* mono_add_internal_call uses "Ns.Type::Method"; mono_method_desc_new expects ':' and '/' for nested types. */
     char dbuf[512];
     const char *cc = strstr(sl->name, "::");
     if (cc && strlen(sl->name) < sizeof(dbuf) - 1) {
@@ -759,10 +787,32 @@ static void mono_icall_find_sig(MonoIcallSlot *sl) {
     } else {
         snprintf(dbuf, sizeof(dbuf), "%s", sl->name);
     }
+    for (char *q = dbuf; *q; q++) {
+        if (*q == '+') *q = '/';
+    }
 
     IcallFindCtx ctx = { dbuf, NULL };
     foreach_asm(icall_find_in_asm, &ctx);
-    if (ctx.method) mono_slot_set_signature(sl, ctx.method, 0);
+    if (ctx.method) {
+        mono_slot_set_signature(sl, ctx.method, 0);
+    } else {
+        static uint64_t s_warned[256];
+        static int s_warn_cnt = 0;
+        uint64_t h = 1469598103934665603ULL;
+        for (const unsigned char *q = (const unsigned char *)sl->name; *q; q++)
+            h = (h ^ *q) * 1099511628211ULL;
+        h |= 1ULL;
+        int first = 0;
+        pthread_mutex_lock(&g_mono_mu);
+        uint32_t idx = (uint32_t)(h & 255U);
+        if (s_warned[idx] != h && s_warn_cnt < 256) {
+            s_warned[idx] = h;
+            s_warn_cnt++;
+            first = 1;
+        }
+        pthread_mutex_unlock(&g_mono_mu);
+        if (first) fprintf(stderr, "[mono] warning: unresolved icall signature '%s'\n", sl->name);
+    }
 }
 /* Job workers can make the first call of an internal call at the same moment, so the signature is built aside
  * and sig_checked is only set once the slot holds all of it. */
@@ -802,6 +852,15 @@ static void mono_read_stack_arg(void *dest, const uint8_t *stack, size_t *offset
 }
 
 
+static CPU64 *mono_current_cpu(void) {
+    if (g_mono_tls_cpu) return g_mono_tls_cpu;
+    if (!g_mono_fallback_init) {
+        rt_init_thread_cpu(&g_mono_fallback_cpu, 4 * 1024 * 1024);
+        g_mono_fallback_init = 1;
+    }
+    return &g_mono_fallback_cpu;
+}
+
 void mono_icall_bridge_call(uint64_t slot, const uint64_t *gprs, const Xmm128 *fprs,
                             const uint8_t *stack, uint64_t *out_gpr, Xmm128 *out_fpr) {
     out_gpr[0] = 0; out_gpr[1] = 0;
@@ -812,14 +871,7 @@ void mono_icall_bridge_call(uint64_t slot, const uint64_t *gprs, const Xmm128 *f
     if (!__atomic_load_n(&sl->sig_checked, __ATOMIC_ACQUIRE)) mono_icall_resolve_sig(sl);
 
 
-    CPU64 *c = g_mono_tls_cpu;
-    if (!c) {
-        if (!g_mono_fallback_init) {
-            rt_init_thread_cpu(&g_mono_fallback_cpu, 4 * 1024 * 1024);
-            g_mono_fallback_init = 1;
-        }
-        c = &g_mono_fallback_cpu;
-    }
+    CPU64 *c = mono_current_cpu();
 
     uint64_t saved_rcx = c->rcx, saved_rdx = c->rdx, saved_r8 = c->r8, saved_r9 = c->r9;
     uint64_t saved_rax = c->rax, saved_rip = c->rip, saved_rsp = c->rsp;
@@ -839,7 +891,7 @@ void mono_icall_bridge_call(uint64_t slot, const uint64_t *gprs, const Xmm128 *f
     int gi = 0, fi = 0, start_k = 0;
     uint64_t sret_va = 0;
     uint8_t rk = sl->result.kind;
-    if (rk == IC_HFA3_F32 || rk == IC_HFA4_F32 || rk == IC_STRUCT16) {
+    if (rk == IC_HFA3_F32 || rk == IC_HFA4_F32 || rk == IC_HFA2_F64 || rk == IC_STRUCT16) {
         sret_va = scratch_va;
         scratch_va += 16ULL;
         memset((void *)(uintptr_t)sret_va, 0, 16);
@@ -890,6 +942,19 @@ void mono_icall_bridge_call(uint64_t slot, const uint64_t *gprs, const Xmm128 *f
                 }
                 uint64_t dst = scratch_va; scratch_va += 16ULL;
                 memcpy((void *)(uintptr_t)dst, fbuf, 16);
+                w64_put_slot(c, frame_rsp, win_slot++, dst, 0, (Xmm128){0});
+            } else if (ak == IC_HFA2_F64) {
+                uint64_t dbuf[2] = {0, 0};
+                if (fi + 2 <= 8) {
+                    memcpy(&dbuf[0], &fprs[fi], 8);
+                    memcpy(&dbuf[1], &fprs[fi + 1], 8);
+                    fi += 2;
+                } else {
+                    fi = 8;
+                    mono_read_stack_arg(dbuf, stack, &stack_offset, arg);
+                }
+                uint64_t dst = scratch_va; scratch_va += 16ULL;
+                memcpy((void *)(uintptr_t)dst, dbuf, 16);
                 w64_put_slot(c, frame_rsp, win_slot++, dst, 0, (Xmm128){0});
             } else if (ak == IC_STRUCT16) {
                 void *dst = (void *)(uintptr_t)scratch_va;
@@ -969,6 +1034,10 @@ void mono_icall_bridge_call(uint64_t slot, const uint64_t *gprs, const Xmm128 *f
         int nf = (rk == IC_HFA3_F32) ? 3 : 4;
         const uint32_t *src = (const uint32_t *)(uintptr_t)sret_va;
         for (int j = 0; j < nf; j++) memcpy(&out_fpr[j], &src[j], 4);
+    } else if (rk == IC_HFA2_F64) {
+        const uint64_t *src = (const uint64_t *)(uintptr_t)sret_va;
+        memcpy(&out_fpr[0], &src[0], 8);
+        memcpy(&out_fpr[1], &src[1], 8);
     } else if (rk == IC_STRUCT16) {
         out_gpr[0] = R64(sret_va);
         out_gpr[1] = R64(sret_va + 8ULL);
@@ -1204,17 +1273,89 @@ static void m_domain_assembly_open(CPU64 *c, void *ud) {
     c->rax = res;
 }
 
-static void m_assembly_open(CPU64 *c, void *ud) {
+typedef struct { uint64_t fn; uint64_t ud; } MonoHookCtx;
+static void mono_asm_load_hook_cb(void *assembly, void *ud) {
+    MonoHookCtx *ctx = (MonoHookCtx *)ud;
+    if (ctx && ctx->fn)
+        rt_invoke_win64(mono_current_cpu(), ctx->fn, (uint64_t)(uintptr_t)assembly, ctx->ud, 0, 0, 0, 0);
+}
+static void *mono_asm_preload_hook_cb(void *aname, char **assemblies_path, void *ud) {
+    MonoHookCtx *ctx = (MonoHookCtx *)ud;
+    if (!ctx || !ctx->fn) return NULL;
+    return (void *)(uintptr_t)rt_invoke_win64(
+        mono_current_cpu(), ctx->fn, (uint64_t)(uintptr_t)aname,
+        (uint64_t)(uintptr_t)assemblies_path, ctx->ud, 0, 0, 0);
+}
+static void *mono_asm_search_hook_cb(void *aname, void *ud) {
+    MonoHookCtx *ctx = (MonoHookCtx *)ud;
+    if (!ctx || !ctx->fn) return NULL;
+    return (void *)(uintptr_t)rt_invoke_win64(
+        mono_current_cpu(), ctx->fn, (uint64_t)(uintptr_t)aname, ctx->ud, 0, 0, 0, 0);
+}
+static void m_install_asm_hook(CPU64 *c, void *ud) {
+    const char *sym = (const char *)ud;
+    if (!c->rcx) return;
+    MonoHookCtx *ctx = (MonoHookCtx *)malloc(sizeof(*ctx));
+    if (!ctx) return;
+    ctx->fn = c->rcx;
+    ctx->ud = c->rdx;
+    g_mono_tls_cpu = c;
+    if (strcmp(sym, "mono_install_assembly_load_hook") == 0) {
+        void (*fn)(void (*)(void *, void *), void *) =
+            (void (*)(void (*)(void *, void *), void *))mono_sym(sym);
+        if (fn) fn(mono_asm_load_hook_cb, ctx);
+        else free(ctx);
+    } else if (strcmp(sym, "mono_install_assembly_search_hook") == 0) {
+        void (*fn)(void *(*)(void *, void *), void *) =
+            (void (*)(void *(*)(void *, void *), void *))mono_sym(sym);
+        if (fn) fn(mono_asm_search_hook_cb, ctx);
+        else free(ctx);
+    } else {
+        void (*fn)(void *(*)(void *, char **, void *), void *) =
+            (void (*)(void *(*)(void *, char **, void *), void *))mono_sym(sym);
+        if (fn) fn(mono_asm_preload_hook_cb, ctx);
+        else free(ctx);
+    }
+}
+
+static void m_set_config_dir(CPU64 *c, void *ud) {
     (void)ud;
+    typedef void (*Fn)(const char *);
+    Fn fn = (Fn)mono_sym("mono_set_config_dir");
+    if (!fn) return;
+    char pbuf[512];
+    const char *arg = NULL;
+    if (g_mono_etc_dir[0]) arg = g_mono_etc_dir;
+    else if (c->rcx) { win32_path_to_posix((const char *)(uintptr_t)c->rcx, pbuf, sizeof(pbuf)); arg = pbuf; }
+    g_mono_tls_cpu = c;
+    fn(arg);
+}
+
+static void m_path_open_2(CPU64 *c, void *ud) {
+    const char *sym = (const char *)ud;
     typedef uint64_t (*Fn)(const char *, uint64_t);
-    Fn fn = (Fn)mono_sym("mono_assembly_open");
+    Fn fn = (Fn)mono_sym(sym);
     if (!fn || !c->rcx) { c->rax = 0; return; }
     char pbuf[512];
     win32_path_to_posix((const char *)(uintptr_t)c->rcx, pbuf, sizeof(pbuf));
     g_mono_tls_cpu = c;
     uint64_t res = fn(pbuf, c->rdx);
     if (mono_log_on())
-        fprintf(stderr, "[mono] assembly_open('%s') -> %p\n", pbuf, (void *)(uintptr_t)res);
+        fprintf(stderr, "[mono] %s('%s') -> %p\n", sym, pbuf, (void *)(uintptr_t)res);
+    c->rax = res;
+}
+
+static void m_path_open_3(CPU64 *c, void *ud) {
+    const char *sym = (const char *)ud;
+    typedef uint64_t (*Fn)(const char *, uint64_t, uint64_t);
+    Fn fn = (Fn)mono_sym(sym);
+    if (!fn || !c->rcx) { c->rax = 0; return; }
+    char pbuf[512];
+    win32_path_to_posix((const char *)(uintptr_t)c->rcx, pbuf, sizeof(pbuf));
+    g_mono_tls_cpu = c;
+    uint64_t res = fn(pbuf, c->rdx, c->r8);
+    if (mono_log_on())
+        fprintf(stderr, "[mono] %s('%s') -> %p\n", sym, pbuf, (void *)(uintptr_t)res);
     c->rax = res;
 }
 
@@ -1548,30 +1689,33 @@ static void m_unity_reflection_method_get_method(CPU64 *c, void *ud) {
  * our GCHandle::GetTarget icall override strips bit 0 for C# UnmarshalUnityObject.
  * Pin strong handles so SGen never moves objects referenced by Unity C++. */
 static void m_gchandle_new_v2(CPU64 *c, void *ud) {
-    typedef uint64_t (*Fn)(uint64_t, uint64_t);
     const char *sym = (const char *)ud;
-    Fn fn = (Fn)mono_sym(sym);
-    if (!fn) { c->rax = 0; return; }
+    void *raw = mono_sym(sym);
+    if (!raw) { c->rax = 0; return; }
     g_mono_tls_cpu = c;
-    uint64_t flag = (strcmp(sym, "mono_gchandle_new_v2") == 0) ? 1ULL : c->rdx;
-    uint64_t h = fn(c->rcx, flag);
+    int is_v2 = (strstr(sym, "_v2") != NULL);
+    int pin = (strcmp(sym, "mono_gchandle_new_v2") == 0 || strcmp(sym, "mono_gchandle_new") == 0);
+    uint64_t flag = pin ? 1ULL : c->rdx;
+    uint64_t h = is_v2
+        ? ((uint64_t (*)(uint64_t, uint64_t))raw)(c->rcx, flag)
+        : (uint64_t)((uint32_t (*)(uint64_t, uint64_t))raw)(c->rcx, flag);
     c->rax = h ? (h | 1ULL) : 0ULL;
 }
 static void m_gchandle_get_target_v2(CPU64 *c, void *ud) {
-    (void)ud;
-    typedef uint64_t (*Fn)(uint64_t);
-    Fn fn = (Fn)mono_sym("mono_gchandle_get_target_v2");
-    if (!fn || !c->rcx) { c->rax = 0; return; }
+    const char *sym = (const char *)ud;
+    void *raw = mono_sym(sym);
+    if (!raw || !c->rcx) { c->rax = 0; return; }
     g_mono_tls_cpu = c;
-    c->rax = fn(c->rcx & ~1ULL);
+    if (strstr(sym, "_v2")) c->rax = ((uint64_t (*)(uint64_t))raw)(c->rcx & ~1ULL);
+    else c->rax = ((uint64_t (*)(uint32_t))raw)((uint32_t)(c->rcx & ~1ULL));
 }
 static void m_gchandle_free_v2(CPU64 *c, void *ud) {
-    (void)ud;
-    typedef void (*Fn)(uint64_t);
-    Fn fn = (Fn)mono_sym("mono_gchandle_free_v2");
-    if (!fn || !c->rcx) return;
+    const char *sym = (const char *)ud;
+    void *raw = mono_sym(sym);
+    if (!raw || !c->rcx) return;
     g_mono_tls_cpu = c;
-    fn(c->rcx & ~1ULL);
+    if (strstr(sym, "_v2")) ((void (*)(uint64_t))raw)(c->rcx & ~1ULL);
+    else ((void (*)(uint32_t))raw)((uint32_t)(c->rcx & ~1ULL));
 }
 
 /* Mono 6.x MonoClass layout (verified against libmonosgen-2.0.dylib):
@@ -1717,13 +1861,21 @@ void rt_register_mono_bridge64(void) {
     REG("mono_jit_init_version", m_jit_init_version, "mono_jit_init_version");
     REG("mono_jit_init_version_for_test_only", m_jit_init_version, "mono_jit_init_version_for_test_only");
     REG("mono_set_dirs", m_set_dirs, NULL);
+    REG("mono_set_config_dir", m_set_config_dir, NULL);
     REG("mono_set_assemblies_path", m_set_assemblies_path, NULL);
     REG("mono_set_assemblies_path_null_separated", m_set_assemblies_path_null_sep, NULL);
     REG("mono_domain_assembly_open", m_domain_assembly_open, NULL);
-    REG("mono_assembly_open", m_assembly_open, NULL);
+    REG("mono_assembly_open", m_path_open_2, "mono_assembly_open");
+    REG("mono_assembly_open_full", m_path_open_3, "mono_assembly_open_full");
+    REG("mono_image_open", m_path_open_2, "mono_image_open");
+    REG("mono_image_open_full", m_path_open_3, "mono_image_open_full");
     REG("mono_assembly_load_from", m_assembly_load_from, "mono_assembly_load_from");
     REG("mono_assembly_load_from_full", m_assembly_load_from, "mono_assembly_load_from_full");
     REG("mono_assembly_foreach", m_assembly_foreach, NULL);
+    REG("mono_install_assembly_preload_hook", m_install_asm_hook, "mono_install_assembly_preload_hook");
+    REG("mono_install_assembly_load_hook", m_install_asm_hook, "mono_install_assembly_load_hook");
+    REG("mono_install_assembly_search_hook", m_install_asm_hook, "mono_install_assembly_search_hook");
+    REG("mono_install_assembly_refonly_preload_hook", m_install_asm_hook, "mono_install_assembly_refonly_preload_hook");
     REG("mono_class_from_name", m_class_from_name, NULL);
     REG("mono_image_open_from_data_with_name", m_image_open_from_data_with_name, NULL);
     REG("mono_config_parse", m_config_parse, NULL);
@@ -1813,10 +1965,14 @@ void rt_register_mono_bridge64(void) {
     REG("mono_gc_start_incremental_collection", m_ret0, NULL);
     REG("mono_gc_set_heap_validate_frequency", m_ret0, NULL);
     REG("mono_gc_set_heap_verifier_callback", m_ret0, NULL);
+    REG("mono_gchandle_new", m_gchandle_new_v2, "mono_gchandle_new");
+    REG("mono_gchandle_new_weakref", m_gchandle_new_v2, "mono_gchandle_new_weakref");
+    REG("mono_gchandle_get_target", m_gchandle_get_target_v2, "mono_gchandle_get_target");
+    REG("mono_gchandle_free", m_gchandle_free_v2, "mono_gchandle_free");
     REG("mono_gchandle_new_v2", m_gchandle_new_v2, "mono_gchandle_new_v2");
     REG("mono_gchandle_new_weakref_v2", m_gchandle_new_v2, "mono_gchandle_new_weakref_v2");
-    REG("mono_gchandle_get_target_v2", m_gchandle_get_target_v2, NULL);
-    REG("mono_gchandle_free_v2", m_gchandle_free_v2, NULL);
+    REG("mono_gchandle_get_target_v2", m_gchandle_get_target_v2, "mono_gchandle_get_target_v2");
+    REG("mono_gchandle_free_v2", m_gchandle_free_v2, "mono_gchandle_free_v2");
     REG("mono_gchandle_is_in_domain_v2", m_ret1, NULL);
     REG("mono_set_find_plugin_callback", m_ret0, NULL);
     REG("mono_dl_fallback_register", m_ret0, NULL);

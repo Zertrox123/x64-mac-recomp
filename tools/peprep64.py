@@ -85,6 +85,7 @@ class PeModule:
     exports: Dict[str, int] = field(default_factory=dict)
     ordinal_exports: Dict[int, int] = field(default_factory=dict)
     forwarders: Dict[str, str] = field(default_factory=dict)
+    ordinal_forwarders: Dict[int, str] = field(default_factory=dict)
     pdata_funcs: List[int] = field(default_factory=list)
     eh_funcs: List[int] = field(default_factory=list)
     tls_callbacks: List[int] = field(default_factory=list)
@@ -255,7 +256,8 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
     # continuations so shrink-wrapped MSVC functions & switch tables stay contiguous).
     exc_rva, exc_sz = data_dirs[DIR_EXCEPTION]
     if exc_rva and exc_sz:
-        for off in range(exc_rva, exc_rva + exc_sz - 11, 12):
+        exc_end = min(exc_rva + exc_sz, len(mod.mem))
+        for off in range(exc_rva, exc_end - 11, 12):
             begin_rva, end_rva, unwind_rva = struct.unpack_from("<III", mod.mem, off)
             if begin_rva and end_rva > begin_rva:
                 # Indirect RUNTIME_FUNCTION entry (bit 0 set): follow target RVA before reading UNWIND_INFO.
@@ -293,7 +295,9 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
                 fn_rva = mod.r32(addr_funcs_rva + ord_idx * 4)
                 if fn_rva == 0:
                     continue
-                if not (exp_rva <= fn_rva < exp_rva + exp_sz):
+                if exp_rva <= fn_rva < exp_rva + exp_sz:
+                    mod.ordinal_forwarders[ord_base + ord_idx] = read_cstr(mod.mem, fn_rva)
+                else:
                     mod.ordinal_exports[ord_base + ord_idx] = base + fn_rva
 
         if addr_names_rva + num_names * 4 <= len(mod.mem) and addr_ords_rva + num_names * 2 <= len(mod.mem):
@@ -351,7 +355,23 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
     imports: Dict[str, Tuple[str, str, int]] = {}  # key -> (dll, sym, thunk_addr)
     next_thunk = THUNK_BASE
 
-    def resolve_pe_import(dll_name: str, sym_name: Optional[str], ordinal: Optional[int], depth: int = 0) -> int:
+    def _resolve_fwd(fwd: str, depth: int, allow_thunk: bool) -> int:
+        if "." not in fwd:
+            return 0
+        fdll, fsym = fwd.split(".", 1)
+        if not fdll.lower().endswith(".dll"):
+            fdll += ".dll"
+        if fsym.startswith("#"):
+            try:
+                ord_val = int(fsym[1:])
+            except ValueError:
+                return 0
+            return resolve_pe_import(fdll, None, ord_val, depth + 1, allow_thunk=allow_thunk)
+        return resolve_pe_import(fdll, fsym, None, depth + 1, allow_thunk=allow_thunk)
+
+    def resolve_pe_import(
+        dll_name: str, sym_name: Optional[str], ordinal: Optional[int], depth: int = 0, allow_thunk: bool = True
+    ) -> int:
         nonlocal next_thunk
         if depth > 6:
             raise ValueError(f"cyclic PE forwarder for {dll_name}!{sym_name}")
@@ -362,27 +382,40 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
                 if sym_name in target_mod.exports:
                     return target_mod.exports[sym_name]
                 if sym_name in target_mod.forwarders:
-                    fwd = target_mod.forwarders[sym_name]
-                    if "." in fwd:
-                        fdll, fsym = fwd.split(".", 1)
-                        if not fdll.lower().endswith(".dll"):
-                            fdll += ".dll"
-                        if fsym.startswith("#"):
-                            try:
-                                ord_val = int(fsym[1:])
-                            except ValueError:
-                                return 0
-                            return resolve_pe_import(fdll, None, ord_val, depth + 1)
-                        return resolve_pe_import(fdll, fsym, None, depth + 1)
-            elif ordinal is not None and ordinal in target_mod.ordinal_exports:
-                return target_mod.ordinal_exports[ordinal]
+                    return _resolve_fwd(target_mod.forwarders[sym_name], depth, allow_thunk)
+            elif ordinal is not None:
+                if ordinal in target_mod.ordinal_exports:
+                    return target_mod.ordinal_exports[ordinal]
+                if ordinal in target_mod.ordinal_forwarders:
+                    return _resolve_fwd(target_mod.ordinal_forwarders[ordinal], depth, allow_thunk)
 
+        if not allow_thunk:
+            return 0
         name_str = sym_name if sym_name is not None else f"#{ordinal}"
         key = f"{dll_key}!{name_str}"
         if key not in imports:
             imports[key] = (dll_key, name_str, next_thunk)
             next_thunk += THUNK_STRIDE
         return imports[key][2]
+
+    # Resolve guest-to-guest forwarders into exports/ordinal_exports without allocating host thunks.
+    for mod in modules:
+        for sname, fwd in mod.forwarders.items():
+            if sname not in mod.exports:
+                try:
+                    addr = _resolve_fwd(fwd, 0, False)
+                except ValueError:
+                    continue
+                if addr:
+                    mod.exports[sname] = addr
+        for ord_val, fwd in mod.ordinal_forwarders.items():
+            if ord_val not in mod.ordinal_exports:
+                try:
+                    addr = _resolve_fwd(fwd, 0, False)
+                except ValueError:
+                    continue
+                if addr:
+                    mod.ordinal_exports[ord_val] = addr
 
     # Patch standard and delay-load IATs, recording guest DLL import dependencies.
     guest_deps: Dict[str, List[str]] = {m.dll_key: [] for m in modules}
@@ -400,7 +433,7 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
                     guest_deps[mod.dll_key].append(mod_by_dll[dep_key].dll_key)
                 src_rva = ilt_rva or iat_rva
                 idx = 0
-                while True:
+                while src_rva + idx * 8 + 8 <= len(mod.mem) and iat_rva + idx * 8 + 8 <= len(mod.mem):
                     thunk = mod.r64(src_rva + idx * 8)
                     if thunk == 0:
                         break
@@ -423,7 +456,15 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
                 )
                 if name_rva == 0 and iat_rva == 0:
                     break
-                if attrs & 1 and int_rva and iat_rva:  # RVA-based (standard on x64)
+                if not (attrs & 1):  # legacy VA-based descriptor (subtract orig_image_base)
+                    if name_rva >= mod.orig_image_base and iat_rva >= mod.orig_image_base and int_rva >= mod.orig_image_base:
+                        name_rva -= mod.orig_image_base
+                        iat_rva -= mod.orig_image_base
+                        int_rva -= mod.orig_image_base
+                    else:
+                        pos += 32
+                        continue
+                if int_rva and iat_rva:
                     dll_name = read_cstr(mod.mem, name_rva)
                     dep_key = dll_name.lower()
                     if dep_key in mod_by_dll and dep_key not in guest_deps[mod.dll_key]:
