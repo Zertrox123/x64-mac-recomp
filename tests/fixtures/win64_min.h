@@ -52,6 +52,13 @@ __declspec(dllimport) HMODULE  GetModuleHandleA(const char *name);
 __declspec(dllimport) void    *GetProcAddress(HMODULE mod, const char *name);
 __declspec(dllimport) void     ExitProcess(DWORD code);
 
+typedef void (*LPFIBER_START_ROUTINE)(void *param);
+__declspec(dllimport) void    *ConvertThreadToFiber(void *param);
+__declspec(dllimport) BOOL     ConvertFiberToThread(void);
+__declspec(dllimport) void    *CreateFiber(size_t stk, LPFIBER_START_ROUTINE fn, void *param);
+__declspec(dllimport) void     SwitchToFiber(void *fiber);
+__declspec(dllimport) void     DeleteFiber(void *fiber);
+
 __declspec(dllimport) int      printf(const char *fmt, ...);
 __declspec(dllimport) void     qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *));
 __declspec(dllimport) void    *memset(void *p, int c, size_t n);

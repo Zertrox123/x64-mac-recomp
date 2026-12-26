@@ -2021,14 +2021,222 @@ static void w_PowerGetActiveScheme(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 
-static uint64_t g_compat_fiber_id = 0xF1B00001ULL;
-static void w_ConvertThreadToFiberEx(CPU64 *c, void *ud) {
+/* ---- Fibers (ConvertThreadToFiber[Ex], CreateFiber[Ex], SwitchToFiber, DeleteFiber,
+ * ConvertFiberToThread) ----
+ *
+ * Every fiber owns a CPU64 (guest registers, guest stack, dispatch cache) and a host
+ * stack, because lifted frames keep their CPU64 pointer on the host stack. A fiber may
+ * resume on another OS thread (job systems do that), so on each switch the target CPU64
+ * takes the running thread's TEB (gs_base), and the TEB's FiberData (+0x20) and
+ * StackBase/StackLimit (+0x08/+0x10) follow the fiber, as on Windows. GetCurrentFiber()
+ * and GetFiberData() are inline TEB reads in guest code, so they work unchanged. Host
+ * stacks are swapped by w32_fiber_swap (AAPCS64 callee-saved registers only).
+ *
+ * Known limit: SEH and setjmp bookkeeping are thread-locals in runtime64.c, so an
+ * exception or longjmp that crosses a fiber switch is not separated per fiber.
+ */
+#if !defined(__aarch64__)
+#error "win32 fibers: host stack switching is implemented for arm64 only"
+#endif
+
+#define TEB_STACK_BASE  0x08
+#define TEB_STACK_LIMIT 0x10
+#define TEB_FIBER_DATA  0x20
+
+#define FIBER_MAGIC              0x5245424946323357ULL /* "W32FIBER" */
+#define FIBER_DEFAULT_GUEST_STACK (1u << 20)
+#define FIBER_MIN_GUEST_STACK     (256u << 10)
+#define FIBER_HOST_STACK          (4u << 20)
+#define SWAP_FRAME_BYTES          160
+
+typedef struct Win32Fiber {
+    uint64_t param;            /* +0x00: GetFiberData() reads *(void **)GetCurrentFiber() */
+    uint64_t magic;
+    uint64_t start;            /* guest LPFIBER_START_ROUTINE */
+    CPU64   *cpu;              /* register file the fiber's lifted frames use */
+    int      owns_cpu;         /* 0: a converted thread, cpu belongs to the thread */
+    uint64_t stack_hi, stack_lo; /* guest stack, published as TEB StackBase/StackLimit */
+    void    *host_sp;          /* saved host sp while suspended */
+    void    *host_stack;
+    size_t   host_stack_size;
+} Win32Fiber;
+
+void w32_fiber_swap(void **save_sp, void *load_sp);
+void w32_fiber_trampoline(void);
+void w32_fiber_entry(Win32Fiber *f);
+
+/* Save x19-x30 and d8-d15 on the current stack, store sp in *save_sp, load
+ * load_sp, restore the same set from it and return into the other context.
+ * A new fiber's frame has x19 = fiber and x30 = w32_fiber_trampoline. */
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl _w32_fiber_swap\n"
+    "_w32_fiber_swap:\n"
+    "    sub  sp, sp, #160\n"
+    "    stp  x19, x20, [sp, #0]\n"
+    "    stp  x21, x22, [sp, #16]\n"
+    "    stp  x23, x24, [sp, #32]\n"
+    "    stp  x25, x26, [sp, #48]\n"
+    "    stp  x27, x28, [sp, #64]\n"
+    "    stp  x29, x30, [sp, #80]\n"
+    "    stp  d8,  d9,  [sp, #96]\n"
+    "    stp  d10, d11, [sp, #112]\n"
+    "    stp  d12, d13, [sp, #128]\n"
+    "    stp  d14, d15, [sp, #144]\n"
+    "    mov  x9, sp\n"
+    "    str  x9, [x0]\n"
+    "    mov  sp, x1\n"
+    "    ldp  x19, x20, [sp, #0]\n"
+    "    ldp  x21, x22, [sp, #16]\n"
+    "    ldp  x23, x24, [sp, #32]\n"
+    "    ldp  x25, x26, [sp, #48]\n"
+    "    ldp  x27, x28, [sp, #64]\n"
+    "    ldp  x29, x30, [sp, #80]\n"
+    "    ldp  d8,  d9,  [sp, #96]\n"
+    "    ldp  d10, d11, [sp, #112]\n"
+    "    ldp  d12, d13, [sp, #128]\n"
+    "    ldp  d14, d15, [sp, #144]\n"
+    "    add  sp, sp, #160\n"
+    "    ret\n"
+    ".p2align 2\n"
+    ".globl _w32_fiber_trampoline\n"
+    "_w32_fiber_trampoline:\n"
+    "    mov  x0, x19\n"
+    "    bl   _w32_fiber_entry\n"
+    "    brk  #1\n");
+
+static Win32Fiber *fiber_from(uint64_t addr) {
+    Win32Fiber *f = (Win32Fiber *)(uintptr_t)addr;
+    return (f && f->magic == FIBER_MAGIC) ? f : NULL;
+}
+
+static Win32Fiber *current_fiber(const CPU64 *c) {
+    return c->gs_base ? fiber_from(R64(c->gs_base + TEB_FIBER_DATA)) : NULL;
+}
+
+void w32_fiber_entry(Win32Fiber *f) {
+    rt_invoke_win64(f->cpu, f->start, f->param, 0, 0, 0, 0, 0);
+    /* On Windows a fiber start routine that returns exits the thread. */
+    fprintf(stderr, "[win32] fiber start routine 0x%llx returned; exiting thread\n",
+            (unsigned long long)f->start);
+    pthread_exit(NULL);
+}
+
+static Win32Fiber *convert_thread(CPU64 *c, uint64_t param) {
+    if (!c->gs_base || current_fiber(c)) return NULL; /* ERROR_ALREADY_FIBER */
+    Win32Fiber *f = (Win32Fiber *)calloc(1, sizeof(*f));
+    if (!f) return NULL;
+    f->magic = FIBER_MAGIC;
+    f->param = param;
+    f->cpu = c;
+    f->stack_hi = R64(c->gs_base + TEB_STACK_BASE);
+    f->stack_lo = R64(c->gs_base + TEB_STACK_LIMIT);
+    W64(c->gs_base + TEB_FIBER_DATA, (uint64_t)(uintptr_t)f);
+    return f;
+}
+
+static Win32Fiber *create_fiber(size_t guest_stack, uint64_t start, uint64_t param) {
+    if (!start) return NULL;
+    if (guest_stack == 0) guest_stack = FIBER_DEFAULT_GUEST_STACK;
+    if (guest_stack < FIBER_MIN_GUEST_STACK) guest_stack = FIBER_MIN_GUEST_STACK;
+    Win32Fiber *f = (Win32Fiber *)calloc(1, sizeof(*f));
+    CPU64 *cpu = (CPU64 *)calloc(1, sizeof(*cpu));
+    void *host = mmap(NULL, FIBER_HOST_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (!f || !cpu || host == MAP_FAILED) {
+        free(f); free(cpu);
+        if (host != MAP_FAILED) munmap(host, FIBER_HOST_STACK);
+        return NULL;
+    }
+    mprotect(host, (size_t)getpagesize(), PROT_NONE); /* guard page */
+
+    CPU64 *running = g_tls_cpu; /* rt_init_thread_cpu() claims g_tls_cpu */
+    rt_init_thread_cpu(cpu, guest_stack);
+    g_tls_cpu = running;
+
+    f->magic = FIBER_MAGIC;
+    f->param = param;
+    f->start = start;
+    f->cpu = cpu;
+    f->owns_cpu = 1;
+    f->stack_hi = R64(cpu->gs_base + TEB_STACK_BASE);
+    f->stack_lo = R64(cpu->gs_base + TEB_STACK_LIMIT);
+    f->host_stack = host;
+    f->host_stack_size = FIBER_HOST_STACK;
+
+    uint64_t *frame = (uint64_t *)((uint8_t *)host + FIBER_HOST_STACK - SWAP_FRAME_BYTES);
+    memset(frame, 0, SWAP_FRAME_BYTES);
+    frame[0] = (uint64_t)(uintptr_t)f;                     /* x19 */
+    frame[11] = (uint64_t)(uintptr_t)w32_fiber_trampoline; /* x30 (x29 = 0 ends backtraces) */
+    f->host_sp = frame;
+    return f;
+}
+
+static void switch_to(CPU64 *c, Win32Fiber *to) {
+    Win32Fiber *cur = current_fiber(c);
+    if (!to || !cur || cur == to) return; /* switching from a non-fiber thread is undefined */
+    uint64_t teb = c->gs_base;
+    to->cpu->gs_base = teb;
+    to->cpu->fs_base = c->fs_base;
+    W64(teb + TEB_FIBER_DATA, (uint64_t)(uintptr_t)to);
+    W64(teb + TEB_STACK_BASE, to->stack_hi);
+    W64(teb + TEB_STACK_LIMIT, to->stack_lo);
+    g_tls_cpu = to->cpu;
+    /* When this returns, whoever switched back to cur (possibly on another
+     * thread) has already published cur's TEB state and g_tls_cpu. */
+    w32_fiber_swap(&cur->host_sp, to->host_sp);
+}
+
+static void delete_fiber(CPU64 *c, Win32Fiber *f) {
+    if (!f) return;
+    if (f == current_fiber(c)) {
+        /* Windows: deleting the running fiber exits the thread. */
+        fprintf(stderr, "[win32] DeleteFiber on the running fiber; exiting thread\n");
+        pthread_exit(NULL);
+    }
+    f->magic = 0;
+    if (f->owns_cpu) {
+        rt_destroy_thread_cpu(f->cpu);
+        free(f->cpu);
+        munmap(f->host_stack, f->host_stack_size);
+    }
+    free(f);
+}
+
+/* ---- kernel32 shims ---- */
+static void w_ConvertThreadToFiber(CPU64 *c, void *ud) {
     (void)ud;
-    c->rax = __atomic_fetch_add(&g_compat_fiber_id, 1, __ATOMIC_RELAXED);
+    c->rax = (uint64_t)(uintptr_t)convert_thread(c, c->rcx);
+}
+static void w_ConvertThreadToFiberEx(CPU64 *c, void *ud) {
+    (void)ud; /* dwFlags (FIBER_FLAG_FLOAT_SWITCH): float state is per CPU64 anyway */
+    c->rax = (uint64_t)(uintptr_t)convert_thread(c, c->rcx);
+}
+static void w_CreateFiber(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = (uint64_t)(uintptr_t)create_fiber((size_t)c->rcx, c->rdx, c->r8);
 }
 static void w_CreateFiberEx(CPU64 *c, void *ud) {
     (void)ud;
-    c->rax = __atomic_fetch_add(&g_compat_fiber_id, 1, __ATOMIC_RELAXED);
+    size_t commit = (size_t)c->rcx, reserve = (size_t)c->rdx;
+    c->rax = (uint64_t)(uintptr_t)create_fiber(reserve > commit ? reserve : commit, c->r9,
+                                               win64_arg_i(c, 4));
+}
+static void w_SwitchToFiber(CPU64 *c, void *ud) {
+    (void)ud;
+    switch_to(c, fiber_from(c->rcx));
+}
+static void w_DeleteFiber(CPU64 *c, void *ud) {
+    (void)ud;
+    delete_fiber(c, fiber_from(c->rcx));
+}
+static void w_ConvertFiberToThread(CPU64 *c, void *ud) {
+    (void)ud;
+    Win32Fiber *f = current_fiber(c);
+    if (!f) { c->rax = 0; return; }
+    W64(c->gs_base + TEB_FIBER_DATA, 0);
+    if (!f->owns_cpu) { f->magic = 0; free(f); }
+    c->rax = 1;
 }
 
 static void w_GetQueuedCompletionStatusEx(CPU64 *c, void *ud) {
@@ -3145,8 +3353,13 @@ void rt_register_win32_compat(void) {
     REG("PowerGetActiveScheme", w_PowerGetActiveScheme);
 
     /* Fibers, IOCP, Overlapped, Waitable Timers */
+    REG("ConvertThreadToFiber", w_ConvertThreadToFiber);
     REG("ConvertThreadToFiberEx", w_ConvertThreadToFiberEx);
+    REG("CreateFiber", w_CreateFiber);
     REG("CreateFiberEx", w_CreateFiberEx);
+    REG("SwitchToFiber", w_SwitchToFiber);
+    REG("DeleteFiber", w_DeleteFiber);
+    REG("ConvertFiberToThread", w_ConvertFiberToThread);
     REG("GetQueuedCompletionStatusEx", w_GetQueuedCompletionStatusEx);
     REG("GetOverlappedResultEx", w_c_ret1);
     REG("CreateWaitableTimerExW", w_c_ret1);

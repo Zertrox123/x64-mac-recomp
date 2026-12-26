@@ -140,6 +140,7 @@ def test_win_smoke64(tmp: str) -> None:
         "InitializeCriticalSection", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
         "CreateThread", "OpenThread", "GetThreadId", "Sleep", "WaitForSingleObject", "CloseHandle",
         "GetModuleHandleA", "GetProcAddress", "ExitProcess",
+        "ConvertThreadToFiber", "ConvertFiberToThread", "CreateFiber", "SwitchToFiber", "DeleteFiber",
     ])
     ucrt_lib = make_import_lib(tmp, "ucrtbase.dll", ["printf", "puts", "qsort", "memset"])
 
@@ -172,6 +173,7 @@ def test_win_smoke64(tmp: str) -> None:
     assert "WIN_SMOKE64 PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
     assert "dll=9001 sum6=910 lerp=12.50" in res.stdout, f"mismatch: {res.stdout!r}"
     assert "threads=8000/1600" in res.stdout, f"thread mismatch: {res.stdout!r}"
+    assert "fibers=5" in res.stdout, f"fiber mismatch: {res.stdout!r}"
 
     # Real Windows x64 .pdata SEH (__try / __finally / __except) multi-frame unwinding via host __C_specific_handler!
     seh_k32 = make_import_lib(tmp, "seh_k32.dll", [
