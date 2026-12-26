@@ -514,6 +514,30 @@ static uint64_t steam_maybe_unwrap_arg(uint64_t arg) {
     return arg;
 }
 
+static uint64_t flat_float_bits(CPU64 *c, int pos) {
+    return pos < 4 ? c->xmm[pos].q[0] : win64_arg_i(c, pos);
+}
+static uint64_t steam_call_with_floats(CPU64 *c, void *fn, uint64_t obj, const char *floats) {
+    uint64_t a[12];
+    double d[8] = { 0 };
+    int na = 0, nd = 0;
+    size_t flen = floats ? strlen(floats) : 0;
+    a[na++] = obj;
+    for (int i = 1; i < 12; i++) {
+        char k = (size_t)i < flen ? floats[i] : 'i';
+        if (k == 'i') {
+            a[na++] = steam_maybe_unwrap_arg(win64_arg_i(c, i));
+        } else {
+            uint64_t v = flat_float_bits(c, i); /* a float sits in the low half of d0..d7, as in xmm */
+            memcpy(&d[nd++], &v, 8);
+        }
+    }
+    while (na < 12) a[na++] = 0;
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                           double, double, double, double, uint64_t, uint64_t, uint64_t, uint64_t);
+    return ((Fn)fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], d[0], d[1], d[2], d[3], a[8], a[9], a[10], a[11]);
+}
+
 static void steam_live_trampoline(CPU64 *c, void *ud) {
     size_t slot = (size_t)(uintptr_t)ud;
     SteamProxy *px = (SteamProxy *)(uintptr_t)c->rcx;
@@ -523,6 +547,16 @@ static void steam_live_trampoline(CPU64 *c, void *ud) {
     if (px->kind == ST_IFACE_HTMLSURFACE) {
         if (slot == 0) { c->rax = 0; return; }
         slot += 1;
+    }
+    /* MSVC reverses overloaded GetStat/SetStat slots vs Itanium ABI (matching steam_local_trampoline). */
+    const char *floats = NULL;
+    if (px->kind == ST_IFACE_USERSTATS) {
+        if (slot == 1) slot = 2;
+        else if (slot == 2) slot = 1;
+        else if (slot == 3) slot = 4;
+        else if (slot == 4) slot = 3;
+        if (slot == 4) floats = "iif";       /* SetStat(const char*, float) */
+        else if (slot == 5) floats = "iifd"; /* UpdateAvgRateStat(const char*, float, double) */
     }
     if (px->kind == ST_IFACE_NETSOCKETS && slot == 46) {
         c->rax = 0;
@@ -566,10 +600,12 @@ static void steam_live_trampoline(CPU64 *c, void *ud) {
             return;
         }
     }
-    uint64_t r = fn((uint64_t)(uintptr_t)px->real_obj,
-                    steam_maybe_unwrap_arg(c->rdx), steam_maybe_unwrap_arg(c->r8),
-                    steam_maybe_unwrap_arg(c->r9),
-                    win64_arg_i(c, 4), win64_arg_i(c, 5), win64_arg_i(c, 6), win64_arg_i(c, 7));
+    uint64_t r = floats
+        ? steam_call_with_floats(c, (void *)fn, (uint64_t)(uintptr_t)px->real_obj, floats)
+        : fn((uint64_t)(uintptr_t)px->real_obj,
+             steam_maybe_unwrap_arg(c->rdx), steam_maybe_unwrap_arg(c->r8),
+             steam_maybe_unwrap_arg(c->r9),
+             win64_arg_i(c, 4), win64_arg_i(c, 5), win64_arg_i(c, 6), win64_arg_i(c, 7));
     if (getenv("ELF64_STEAM_TRACE")) {
         if (px->kind == ST_IFACE_FRIENDS && slot == 3) {
             fprintf(stderr, "[steam] GetFriendCount(0x%llx) -> %lld\n", (unsigned long long)c->rdx, (long long)(int32_t)r);
@@ -1355,14 +1391,18 @@ typedef struct FlatEntry {
     const char *floats;   /* per Win64 position: f = float, d = double, i = integer */
 } FlatEntry;
 static FlatEntry *g_flat = NULL;
-static uint64_t flat_float_bits(CPU64 *c, int pos) {
-    return pos < 4 ? c->xmm[pos].q[0] : win64_arg_i(c, pos);
-}
 static void w_steam_flat(CPU64 *c, void *ud) {
     FlatEntry *e = (FlatEntry *)ud;
     if (!g_steam_live) {
         if (e->local) { e->local(c, e->local_ud); return; }
-        if (strncmp(e->name, "SteamAPI_ISteamClient_", 22) == 0 && c->rcx) { steam_local_trampoline(c, (void *)(uintptr_t)4); return; }
+        if (strncmp(e->name, "SteamAPI_ISteamClient_", 22) == 0 && c->rcx) {
+            const char *m = e->name + 22;
+            if (strcmp(m, "CreateSteamPipe") == 0)            { steam_local_trampoline(c, (void *)(uintptr_t)0); return; }
+            if (strcmp(m, "BReleaseSteamPipe") == 0)          { steam_local_trampoline(c, (void *)(uintptr_t)1); return; }
+            if (strcmp(m, "ConnectToGlobalUser") == 0)        { steam_local_trampoline(c, (void *)(uintptr_t)2); return; }
+            if (strcmp(m, "CreateLocalUser") == 0)            { steam_local_trampoline(c, (void *)(uintptr_t)3); return; }
+            if (strncmp(m, "GetISteam", 9) == 0)              { steam_local_trampoline(c, (void *)(uintptr_t)4); return; }
+        }
         c->rax = 0;
         return;
     }
@@ -1386,23 +1426,7 @@ static void w_steam_flat(CPU64 *c, void *ud) {
         c->rax = c->rcx;
         return;
     }
-    uint64_t a[12];
-    double d[8] = { 0 };
-    int na = 0, nd = 0;
-    for (int i = 0; i < 12; i++) {
-        char k = e->floats && (size_t)i < strlen(e->floats) ? e->floats[i] : 'i';
-        if (k == 'i') {
-            uint64_t v = i == 0 ? c->rcx : i == 1 ? c->rdx : i == 2 ? c->r8 : i == 3 ? c->r9 : win64_arg_i(c, i);
-            a[na++] = steam_maybe_unwrap_arg(v);
-        } else {
-            uint64_t v = flat_float_bits(c, i); /* a float sits in the low half of d0..d7, as in xmm */
-            memcpy(&d[nd++], &v, 8);
-        }
-    }
-    while (na < 12) a[na++] = 0;
-    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-                           double, double, double, double, uint64_t, uint64_t, uint64_t, uint64_t);
-    c->rax = ((Fn)e->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], d[0], d[1], d[2], d[3], a[8], a[9], a[10], a[11]);
+    c->rax = steam_call_with_floats(c, e->fn, steam_maybe_unwrap_arg(c->rcx), e->floats);
     if (getenv("ELF64_STEAM_TRACE"))
         fprintf(stderr, "[steam] %s(0x%llx, 0x%llx, 0x%llx) -> 0x%llx\n", e->name + 9, (unsigned long long)c->rdx,
                 (unsigned long long)c->r8, (unsigned long long)c->r9, (unsigned long long)c->rax);

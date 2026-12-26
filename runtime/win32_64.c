@@ -373,17 +373,31 @@ static size_t vm_track_remove(uint64_t base) {
     return 0;
 }
 
+static int win_prot_to_posix(uint32_t np) {
+    int prot = PROT_READ | PROT_WRITE;
+    uint32_t base_p = np & 0xFFU;
+    if (base_p == 0x02 /* R */ || base_p == 0x10 /* X */ || base_p == 0x20 /* RX */) prot = PROT_READ; /* guest code is lifted */
+    else if (base_p == 0x01 /* NOACCESS */) prot = PROT_NONE;
+    if (np & 0x100U /* PAGE_GUARD */) prot = PROT_NONE;
+    return prot;
+}
+
 static void w_VirtualAlloc(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t req_addr = c->rcx;
-    size_t   sz       = (size_t)c->rdx;
+    size_t   req_sz   = (size_t)c->rdx;
+    size_t   sz       = req_sz ? req_sz : 0x10000;
     uint32_t fl_type  = (uint32_t)c->r8;
-    if (sz == 0) sz = 0x10000;
     sz = (sz + 0x3FFFULL) & ~0x3FFFULL;
 
     /* MEM_COMMIT (0x1000) without MEM_RESERVE (0x2000) inside an already-reserved region. */
     if ((fl_type & 0x1000) && !(fl_type & 0x2000) && req_addr && vm_contains(req_addr)) {
-        c->rax = req_addr & ~0xFFFULL; /* guest pages are 4 KiB: callers check they got what they asked */
+        uint64_t pg = (uint64_t)getpagesize();
+        uint64_t base = req_addr & ~0xFFFULL;
+        uint64_t lo = base & ~(pg - 1ULL);
+        uint64_t hi = (base + (req_sz ? req_sz : 0x1000) + pg - 1ULL) & ~(pg - 1ULL);
+        mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), win_prot_to_posix((uint32_t)c->r9));
+        c->rax = base; /* guest pages are 4 KiB: callers check they got what they asked */
         return;
     }
 
@@ -430,16 +444,7 @@ static void w_VirtualProtect(CPU64 *c, void *ud) {
     uint64_t pg = (uint64_t)getpagesize();
     uint64_t lo = addr & ~(pg - 1ULL);
     uint64_t hi = (addr + sz + pg - 1ULL) & ~(pg - 1ULL);
-    int prot = 0;
-    uint32_t base_p = np & 0xFFU;
-    if (base_p == 0x02 /* R */) prot = PROT_READ;
-    else if (base_p == 0x04 /* RW */ || base_p == 0x08 /* WC */) prot = PROT_READ | PROT_WRITE;
-    else if (base_p == 0x10 /* X */ || base_p == 0x20 /* RX */) prot = PROT_READ; /* guest code is lifted */
-    else if (base_p == 0x40 /* RWX */ || base_p == 0x80 /* XWC */) prot = PROT_READ | PROT_WRITE;
-    else if (base_p == 0x01 /* NOACCESS */) prot = PROT_NONE;
-    else prot = PROT_READ | PROT_WRITE;
-    if (np & 0x100U /* PAGE_GUARD */) prot = PROT_NONE;
-    c->rax = (mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), prot) == 0) ? 1 : 0;
+    c->rax = (mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), win_prot_to_posix(np)) == 0) ? 1 : 0;
 }
 
 void win32_set_last_error(uint32_t err) { g_last_error = err; }
@@ -504,6 +509,19 @@ static int is_unloaded_mono(const char *name) {
 static void note_mono_load(const char *name) {
     if (name && is_unloaded_mono(name)) atomic_store(&g_mono_requested, 1);
 }
+static _Thread_local char g_last_host_dll[64];
+static void remember_host_dll(const char *name) {
+    if (!name || !*name) return;
+    const char *base = name;
+    for (const char *p = name; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+    size_t i = 0;
+    for (; base[i] && i + 5 < sizeof(g_last_host_dll); i++) {
+        char ch = base[i];
+        g_last_host_dll[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+    }
+    g_last_host_dll[i] = '\0';
+    if (!strchr(g_last_host_dll, '.')) memcpy(g_last_host_dll + i, ".dll", 5);
+}
 static void w_GetModuleHandleA(CPU64 *c, void *ud) {
     (void)ud;
     const char *name = (const char *)(uintptr_t)c->rcx;
@@ -512,7 +530,10 @@ static void w_GetModuleHandleA(CPU64 *c, void *ud) {
     if (!base && name && strstr(name, "d3d9")) base = rt_find_module_base("dxvk_d3d9.dll");
     if (name && strstr(name, "shaderapidx9") && rt_find_module_base("shaderapivk.dll"))
         base = rt_find_module_base("shaderapivk.dll");
-    if (!base && name && is_host_system_dll(name) && !is_unloaded_mono(name)) base = win32_host_hmodule();
+    if (!base && name && is_host_system_dll(name) && !is_unloaded_mono(name)) {
+        remember_host_dll(name);
+        base = win32_host_hmodule();
+    }
     if (!base && name && getenv("ELF64_TRACE")) {
         fprintf(stderr, "[win32] LoadLibrary/GetModuleHandle('%s') -> NULL (not loaded)\n", name);
     }
@@ -526,7 +547,10 @@ static void w_GetModuleHandleW(CPU64 *c, void *ud) {
     if (!base && c->rcx && strstr(buf, "d3d9")) base = rt_find_module_base("dxvk_d3d9.dll");
     if (c->rcx && strstr(buf, "shaderapidx9") && rt_find_module_base("shaderapivk.dll"))
         base = rt_find_module_base("shaderapivk.dll");
-    if (!base && c->rcx && is_host_system_dll(buf) && !is_unloaded_mono(buf)) base = win32_host_hmodule();
+    if (!base && c->rcx && is_host_system_dll(buf) && !is_unloaded_mono(buf)) {
+        remember_host_dll(buf);
+        base = win32_host_hmodule();
+    }
     if (!base && c->rcx && getenv("ELF64_TRACE")) {
         fprintf(stderr, "[win32] LoadLibraryW/GetModuleHandleW('%s') -> NULL (not loaded)\n", buf);
     }
@@ -575,10 +599,56 @@ static void w_SearchPathW(CPU64 *c, void *ud) {
     }
 }
 
+static uint64_t resolve_ordinal_shim(uint64_t hmod, uint32_t ord) {
+    static const char *const k_ord_dlls[] = {
+        "ws2_32.dll", "wsock32.dll", "oleaut32.dll", "shlwapi.dll", "uxtheme.dll",
+        "comctl32.dll", "winspool.drv", "dsound.dll", "dinput8.dll",
+        "xaudio2_9redist.dll", "xaudio2_8.dll", "xinput1_3.dll", "xinput9_1_0.dll", NULL
+    };
+    char key[96];
+    void *sud = NULL;
+    RTShimFn fn = NULL;
+    if (hmod && hmod != win32_host_hmodule()) {
+        for (size_t i = 0; i < g_rt_module_count; i++) {
+            if (g_rt_modules[i].map_addr == hmod) {
+                char lower[64];
+                size_t j = 0;
+                for (; g_rt_modules[i].name[j] && j + 1 < sizeof(lower); j++) {
+                    char ch = g_rt_modules[i].name[j];
+                    lower[j] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+                }
+                lower[j] = '\0';
+                snprintf(key, sizeof(key), "%s!#%u", lower, ord);
+                fn = rt_find_shim(key, &sud);
+                if (fn) return rt_alloc_dynamic_thunk(key, fn, sud);
+                return 0;
+            }
+        }
+    }
+    if (g_last_host_dll[0]) {
+        snprintf(key, sizeof(key), "%s!#%u", g_last_host_dll, ord);
+        fn = rt_find_shim(key, &sud);
+        if (fn) return rt_alloc_dynamic_thunk(key, fn, sud);
+    }
+    snprintf(key, sizeof(key), "#%u", ord);
+    fn = rt_find_shim(key, &sud);
+    if (fn) return rt_alloc_dynamic_thunk(key, fn, sud);
+    for (int i = 0; k_ord_dlls[i]; i++) {
+        snprintf(key, sizeof(key), "%s!#%u", k_ord_dlls[i], ord);
+        fn = rt_find_shim(key, &sud);
+        if (fn) return rt_alloc_dynamic_thunk(key, fn, sud);
+    }
+    return 0;
+}
+
 static void w_GetProcAddress(CPU64 *c, void *ud) {
     (void)ud;
     const char *sym = (const char *)(uintptr_t)c->rdx;
-    if (!sym || (uintptr_t)sym < 0x10000) { c->rax = 0; return; }
+    if (!sym) { c->rax = 0; return; }
+    if ((uintptr_t)sym < 0x10000) {
+        c->rax = resolve_ordinal_shim(c->rcx, (uint32_t)(uintptr_t)sym);
+        return;
+    }
     uint64_t host_hm = win32_host_hmodule();
     if (sym[0] == 'S' && (!c->rcx || c->rcx == host_hm)) {
         uint64_t st = win32_steam_flat_proc(sym);
@@ -1216,25 +1286,27 @@ static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int w
     }
 }
 
+static void wh_join_if_thread(uint64_t h) {
+    pthread_t to_join = 0;
+    int do_join = 0;
+    pthread_mutex_lock(&g_wh_mu);
+    WinHandleObj *ho = wh_get(h);
+    if (ho && ho->kind == WH_THREAD && !ho->joined && !ho->detached) {
+        ho->joined = 1;
+        to_join = ho->tid;
+        do_join = 1;
+    }
+    pthread_mutex_unlock(&g_wh_mu);
+    if (do_join) pthread_join(to_join, NULL);
+}
+
 static void w_WaitForSingleObject(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t h = c->rcx;
     uint32_t ms = (uint32_t)c->rdx;
     g_tls_waited_thread = 0;
     uint32_t r = wait_handles_impl(&h, 1, 0, ms);
-    if (r == 0 && g_tls_waited_thread) {
-        pthread_t to_join = 0;
-        int do_join = 0;
-        pthread_mutex_lock(&g_wh_mu);
-        WinHandleObj *ho = wh_get(h);
-        if (ho && ho->kind == WH_THREAD && !ho->joined && !ho->detached) {
-            ho->joined = 1;
-            to_join = ho->tid;
-            do_join = 1;
-        }
-        pthread_mutex_unlock(&g_wh_mu);
-        if (do_join) pthread_join(to_join, NULL);
-    }
+    if (r == 0 && g_tls_waited_thread) wh_join_if_thread(h);
     c->rax = r;
 }
 static void w_WaitForMultipleObjects(CPU64 *c, void *ud) {
@@ -1246,7 +1318,16 @@ static void w_WaitForMultipleObjects(CPU64 *c, void *ud) {
     if (count == 0 || count > 64 || !arr_va) { c->rax = 0xFFFFFFFFU; return; }
     uint64_t hs[64];
     for (uint32_t i = 0; i < count; i++) hs[i] = R64(arr_va + i * 8ULL);
-    c->rax = wait_handles_impl(hs, count, wait_all, ms);
+    g_tls_waited_thread = 0;
+    uint32_t r = wait_handles_impl(hs, count, wait_all, ms);
+    if (g_tls_waited_thread) {
+        if (wait_all && r == 0) {
+            for (uint32_t i = 0; i < count; i++) wh_join_if_thread(hs[i]);
+        } else if (!wait_all && r < count) {
+            wh_join_if_thread(hs[r]);
+        }
+    }
+    c->rax = r;
 }
 static void w_GetExitCodeThread(CPU64 *c, void *ud) {
     (void)ud;
@@ -1279,6 +1360,7 @@ static void w_CloseHandle(CPU64 *c, void *ud) {
         pthread_detach(ho->tid);
     }
     pthread_cond_broadcast(&ho->ev_cv);
+    if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
     wh_free_locked(ho);
     pthread_mutex_unlock(&g_wh_mu);
     if (fd_to_close >= 0) close(fd_to_close);
@@ -1365,7 +1447,15 @@ static void w_WriteFile(CPU64 *c, void *ud) {
     if (ov) {
         uint64_t off = (uint64_t)R32(ov + 16) | ((uint64_t)R32(ov + 20) << 32);
         n = pwrite(fd, (const void *)(uintptr_t)c->rdx, (size_t)(uint32_t)c->r8, (off_t)off);
-        if (n >= 0) { W64(ov + 0, 0); W64(ov + 8, (uint64_t)n); }
+        uint64_t st = 0;
+        if (n < 0) {
+            st = (errno == ENOSPC) ? 112U : (errno == EBADF) ? 6U : (errno == EACCES || errno == EPERM) ? 5U : 1117U;
+            win32_set_last_error((uint32_t)st);
+        }
+        __atomic_store_n((uint64_t *)(uintptr_t)(ov + 0), st, __ATOMIC_RELEASE);
+        W64(ov + 8, n >= 0 ? (uint64_t)n : 0ULL);
+        uint64_t hev = R64(ov + 24) & ~1ULL;
+        if (hev) { CPU64 tmp = {0}; tmp.rcx = hev; w_SetEvent(&tmp, NULL); }
     } else {
         n = write(fd, (const void *)(uintptr_t)c->rdx, (size_t)(uint32_t)c->r8);
     }
@@ -1377,8 +1467,33 @@ static void w_OutputDebugStringA(CPU64 *c, void *ud) {
     (void)ud;
     if (c->rcx) fprintf(stderr, "[ODS] %s", (const char *)(uintptr_t)c->rcx);
 }
+static uint32_t utf8_next_cp(const uint8_t *src, size_t nbytes, size_t *pi) {
+    size_t i = *pi;
+    uint32_t uc = src[i++];
+    if (uc >= 0x80U) {
+        if ((uc & 0xE0U) == 0xC0U && i < nbytes && (src[i] & 0xC0U) == 0x80U) {
+            uc = ((uc & 0x1FU) << 6) | (src[i++] & 0x3FU);
+        } else if ((uc & 0xF0U) == 0xE0U && i + 1 < nbytes &&
+                   (src[i] & 0xC0U) == 0x80U && (src[i + 1] & 0xC0U) == 0x80U) {
+            uc = ((uc & 0x0FU) << 12) | ((src[i] & 0x3FU) << 6) | (src[i + 1] & 0x3FU);
+            i += 2;
+        } else if ((uc & 0xF8U) == 0xF0U && i + 2 < nbytes &&
+                   (src[i] & 0xC0U) == 0x80U && (src[i + 1] & 0xC0U) == 0x80U && (src[i + 2] & 0xC0U) == 0x80U) {
+            uc = ((uc & 0x07U) << 18) | ((src[i] & 0x3FU) << 12) | ((src[i + 1] & 0x3FU) << 6) | (src[i + 2] & 0x3FU);
+            i += 3;
+        }
+    }
+    *pi = i;
+    return uc;
+}
 static void w_MultiByteToWideChar(CPU64 *c, void *ud) {
     (void)ud;
+    static const uint16_t k_cp1252[32] = {
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    };
     uint32_t cp = (uint32_t)c->rcx;
     const uint8_t *src = (const uint8_t *)(uintptr_t)c->r8;
     int slen = (int)(int32_t)c->r9;
@@ -1389,20 +1504,8 @@ static void w_MultiByteToWideChar(CPU64 *c, void *ud) {
     size_t out = 0;
     size_t i = 0;
     while (i < nbytes) {
-        uint32_t uc = src[i++];
-        if (cp == 65001U && uc >= 0x80U) {
-            if ((uc & 0xE0U) == 0xC0U && i < nbytes && (src[i] & 0xC0U) == 0x80U) {
-                uc = ((uc & 0x1FU) << 6) | (src[i++] & 0x3FU);
-            } else if ((uc & 0xF0U) == 0xE0U && i + 1 < nbytes &&
-                       (src[i] & 0xC0U) == 0x80U && (src[i + 1] & 0xC0U) == 0x80U) {
-                uc = ((uc & 0x0FU) << 12) | ((src[i] & 0x3FU) << 6) | (src[i + 1] & 0x3FU);
-                i += 2;
-            } else if ((uc & 0xF8U) == 0xF0U && i + 2 < nbytes &&
-                       (src[i] & 0xC0U) == 0x80U && (src[i + 1] & 0xC0U) == 0x80U && (src[i + 2] & 0xC0U) == 0x80U) {
-                uc = ((uc & 0x07U) << 18) | ((src[i] & 0x3FU) << 12) | ((src[i + 1] & 0x3FU) << 6) | (src[i + 2] & 0x3FU);
-                i += 3;
-            }
-        }
+        uint32_t uc = (cp == 65001U) ? utf8_next_cp(src, nbytes, &i) : src[i++];
+        if (cp != 65001U && uc >= 0x80U && uc <= 0x9FU) uc = k_cp1252[uc - 0x80U];
         if (uc <= 0xFFFFU) {
             if (dst && dst_cap > 0 && out < (size_t)dst_cap) dst[out] = (uint16_t)uc;
             out++;
@@ -2685,7 +2788,18 @@ static void pump_sdl_to_msgq(void) {
             }
         } else if (ev.type == SDL_TEXTINPUT && ev.text.text[0]) {
             uint64_t h = hwnd_for_sdl_id(ev.text.windowID);
-            msg_push(h, 0x0102 /* WM_CHAR */, (uint8_t)ev.text.text[0], 1ULL);
+            const uint8_t *s = (const uint8_t *)ev.text.text;
+            size_t n = strlen(ev.text.text), i = 0;
+            while (i < n) {
+                uint32_t uc = utf8_next_cp(s, n, &i);
+                if (uc <= 0xFFFFU) {
+                    msg_push(h, 0x0102 /* WM_CHAR */, uc, 1ULL);
+                } else {
+                    uint32_t v = uc - 0x10000U;
+                    msg_push(h, 0x0102, 0xD800U + (v >> 10), 1ULL);
+                    msg_push(h, 0x0102, 0xDC00U + (v & 0x3FFU), 1ULL);
+                }
+            }
         } else if (ev.type == SDL_WINDOWEVENT) {
             uint64_t h = hwnd_for_sdl_id(ev.window.windowID);
             if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {

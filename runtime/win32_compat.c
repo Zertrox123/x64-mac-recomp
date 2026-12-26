@@ -739,12 +739,73 @@ static void w_GetClassNameW(CPU64 *c, void *ud) {
 }
 static void w_MsgWaitForMultipleObjectsEx(CPU64 *c, void *ud) {
     (void)ud;
-    uint32_t timeout = (uint32_t)c->r8;
-    if (timeout > 0 && timeout != 0xFFFFFFFFU) {
-        struct timespec ts = { timeout / 1000, (long)(timeout % 1000) * 1000000L };
-        nanosleep(&ts, NULL);
+    if ((uint32_t)c->rcx == 0) {
+        uint32_t timeout = (uint32_t)c->r8;
+        if (timeout > 0 && timeout != 0xFFFFFFFFU) {
+            struct timespec ts = { timeout / 1000U, (long)(timeout % 1000U) * 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        c->rax = 258; /* WAIT_TIMEOUT */
+        return;
     }
-    c->rax = 258; /* WAIT_TIMEOUT */
+    void *sud = NULL;
+    RTShimFn fn = rt_find_shim("WaitForMultipleObjects", &sud);
+    if (!fn) { c->rax = 258; return; }
+    CPU64 tmp = {0};
+    tmp.rcx = c->rcx;
+    tmp.rdx = c->rdx;
+    tmp.r8  = (win64_arg_i(c, 4) & 1ULL) ? 1 : 0; /* MWMO_WAITALL */
+    tmp.r9  = (uint32_t)c->r8;
+    fn(&tmp, sud);
+    c->rax = tmp.rax;
+}
+static void w_SignalObjectAndWait(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t hsig = c->rcx, hwait = c->rdx;
+    uint32_t ms = (uint32_t)c->r8;
+    int signaled = 0;
+    void *sud = NULL;
+    RTShimFn fn = rt_find_shim("SetEvent", &sud);
+    if (fn) { CPU64 tmp = {0}; tmp.rcx = hsig; fn(&tmp, sud); signaled = (tmp.rax != 0); }
+    if (!signaled && (fn = rt_find_shim("ReleaseSemaphore", &sud))) {
+        CPU64 tmp = {0}; tmp.rcx = hsig; tmp.rdx = 1; fn(&tmp, sud); signaled = (tmp.rax != 0);
+    }
+    if (!signaled && hsig >= WIN32_HANDLE_MUTEX_BASE && hsig < WIN32_HANDLE_MUTEX_LIMIT &&
+        (fn = rt_find_shim("ReleaseMutex", &sud))) {
+        CPU64 tmp = {0}; tmp.rcx = hsig; fn(&tmp, sud); signaled = (tmp.rax != 0);
+    }
+    if (!signaled) { win32_set_last_error(6U /* ERROR_INVALID_HANDLE */); c->rax = 0xFFFFFFFFU; return; }
+    fn = rt_find_shim("WaitForSingleObject", &sud);
+    if (!fn) { c->rax = 0xFFFFFFFFU; return; }
+    CPU64 tmp = {0}; tmp.rcx = hwait; tmp.rdx = ms;
+    fn(&tmp, sud);
+    c->rax = tmp.rax;
+}
+static void w_GetOverlappedResultEx(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t ov = c->rdx, p_bytes = c->r8;
+    uint32_t ms = (uint32_t)c->r9;
+    if (!ov) { win32_set_last_error(87U); c->rax = 0; return; }
+    uint64_t st = __atomic_load_n((uint64_t *)(uintptr_t)ov, __ATOMIC_ACQUIRE);
+    if (st == 0x103ULL /* STATUS_PENDING */) {
+        if (ms == 0) { win32_set_last_error(996U /* ERROR_IO_INCOMPLETE */); c->rax = 0; return; }
+        uint64_t hev = R64(ov + 24) & ~1ULL;
+        if (!hev) { win32_set_last_error(996U); c->rax = 0; return; }
+        void *sud = NULL;
+        RTShimFn wfs = rt_find_shim("WaitForSingleObject", &sud);
+        if (wfs) {
+            CPU64 tmp = {0}; tmp.rcx = hev; tmp.rdx = ms;
+            wfs(&tmp, sud);
+            if (tmp.rax == 0x102U /* WAIT_TIMEOUT */) { win32_set_last_error(258U); c->rax = 0; return; }
+            if (tmp.rax == 0xFFFFFFFFU) { c->rax = 0; return; }
+        }
+        st = __atomic_load_n((uint64_t *)(uintptr_t)ov, __ATOMIC_ACQUIRE);
+        if (st == 0x103ULL) { win32_set_last_error(996U); c->rax = 0; return; }
+    }
+    if (p_bytes) W32(p_bytes, (uint32_t)R64(ov + 8));
+    if (st == 0) { c->rax = 1; return; }
+    win32_set_last_error(st == 0xC0000011ULL ? 38U /* ERROR_HANDLE_EOF */ : (uint32_t)st);
+    c->rax = 0;
 }
 
 /* ---- WinMM ---- */
@@ -782,12 +843,56 @@ static void w_GetTextFaceA(CPU64 *c, void *ud) {
 }
 
 /* ---- MSVC C++ Runtime (msvcp140.dll) core shims ---- */
-typedef struct { pthread_mutex_t mu; int inited; } MsvcpMtx;
-typedef struct { pthread_cond_t  cv; int inited; } MsvcpCnd;
+#define MSVCP_HT_BUCKETS 1024U
+typedef struct MsvcpMtx { uint64_t addr; pthread_mutex_t mu; int inited; struct MsvcpMtx *next; } MsvcpMtx;
+typedef struct MsvcpCnd { uint64_t addr; pthread_cond_t  cv; int inited; struct MsvcpCnd *next; } MsvcpCnd;
+static pthread_mutex_t g_msvcp_ht_mu = PTHREAD_MUTEX_INITIALIZER;
+static MsvcpMtx *g_msvcp_mtx_ht[MSVCP_HT_BUCKETS];
+static MsvcpCnd *g_msvcp_cnd_ht[MSVCP_HT_BUCKETS];
 static pthread_mutex_t g_msvcp_lockit_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_msvcp_cout[256];
 static uint8_t g_msvcp_locimp[128];
 static uint64_t g_msvcp_facet_id = 1;
+
+static inline uint32_t msvcp_ht_idx(uint64_t a) {
+    return (uint32_t)((a ^ (a >> 13) ^ (a >> 27)) & (MSVCP_HT_BUCKETS - 1U));
+}
+static MsvcpMtx *get_msvcp_mtx(uint64_t addr) {
+    if (!addr) return NULL;
+    uint64_t p = R64(addr);
+    if (p >= 0x10000ULL) return (MsvcpMtx *)(uintptr_t)p;
+    uint32_t b = msvcp_ht_idx(addr);
+    pthread_mutex_lock(&g_msvcp_ht_mu);
+    for (MsvcpMtx *m = g_msvcp_mtx_ht[b]; m; m = m->next) {
+        if (m->addr == addr) { pthread_mutex_unlock(&g_msvcp_ht_mu); return m; }
+    }
+    MsvcpMtx *m = (MsvcpMtx *)calloc(1, sizeof(MsvcpMtx));
+    m->addr = addr;
+    pthread_mutex_init(&m->mu, NULL);
+    m->inited = 1;
+    m->next = g_msvcp_mtx_ht[b];
+    g_msvcp_mtx_ht[b] = m;
+    pthread_mutex_unlock(&g_msvcp_ht_mu);
+    return m;
+}
+static MsvcpCnd *get_msvcp_cnd(uint64_t addr) {
+    if (!addr) return NULL;
+    uint64_t p = R64(addr);
+    if (p >= 0x10000ULL) return (MsvcpCnd *)(uintptr_t)p;
+    uint32_t b = msvcp_ht_idx(addr);
+    pthread_mutex_lock(&g_msvcp_ht_mu);
+    for (MsvcpCnd *cv = g_msvcp_cnd_ht[b]; cv; cv = cv->next) {
+        if (cv->addr == addr) { pthread_mutex_unlock(&g_msvcp_ht_mu); return cv; }
+    }
+    MsvcpCnd *cv = (MsvcpCnd *)calloc(1, sizeof(MsvcpCnd));
+    cv->addr = addr;
+    pthread_cond_init(&cv->cv, NULL);
+    cv->inited = 1;
+    cv->next = g_msvcp_cnd_ht[b];
+    g_msvcp_cnd_ht[b] = cv;
+    pthread_mutex_unlock(&g_msvcp_ht_mu);
+    return cv;
+}
 
 static void w_msvcp_ret_this(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx; }
 static void w_msvcp_Mtx_init_in_situ(CPU64 *c, void *ud) {
@@ -806,26 +911,42 @@ static void w_msvcp_Mtx_init_in_situ(CPU64 *c, void *ud) {
 }
 static void w_msvcp_Mtx_destroy_in_situ(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx) {
-        MsvcpMtx *m = (MsvcpMtx *)(uintptr_t)R64(c->rcx);
-        if (m && m->inited) { pthread_mutex_destroy(&m->mu); free(m); W64(c->rcx, 0); }
+    if (!c->rcx) return;
+    uint64_t p = R64(c->rcx);
+    if (p >= 0x10000ULL) {
+        MsvcpMtx *m = (MsvcpMtx *)(uintptr_t)p;
+        if (m->inited) { pthread_mutex_destroy(&m->mu); free(m); W64(c->rcx, 0); }
+        return;
     }
+    uint32_t b = msvcp_ht_idx(c->rcx);
+    pthread_mutex_lock(&g_msvcp_ht_mu);
+    for (MsvcpMtx **pp = &g_msvcp_mtx_ht[b]; *pp; pp = &(*pp)->next) {
+        if ((*pp)->addr == c->rcx) {
+            MsvcpMtx *m = *pp;
+            *pp = m->next;
+            pthread_mutex_unlock(&g_msvcp_ht_mu);
+            pthread_mutex_destroy(&m->mu);
+            free(m);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_msvcp_ht_mu);
 }
 static void w_msvcp_Mtx_lock(CPU64 *c, void *ud) {
     (void)ud;
-    MsvcpMtx *m = c->rcx ? (MsvcpMtx *)(uintptr_t)R64(c->rcx) : NULL;
+    MsvcpMtx *m = get_msvcp_mtx(c->rcx);
     if (m && m->inited) pthread_mutex_lock(&m->mu);
     c->rax = 0;
 }
 static void w_msvcp_Mtx_trylock(CPU64 *c, void *ud) {
     (void)ud;
-    MsvcpMtx *m = c->rcx ? (MsvcpMtx *)(uintptr_t)R64(c->rcx) : NULL;
+    MsvcpMtx *m = get_msvcp_mtx(c->rcx);
     if (m && m->inited) c->rax = (pthread_mutex_trylock(&m->mu) == 0) ? 0 : 3 /* _Thrd_busy */;
     else c->rax = 0;
 }
 static void w_msvcp_Mtx_unlock(CPU64 *c, void *ud) {
     (void)ud;
-    MsvcpMtx *m = c->rcx ? (MsvcpMtx *)(uintptr_t)R64(c->rcx) : NULL;
+    MsvcpMtx *m = get_msvcp_mtx(c->rcx);
     if (m && m->inited) pthread_mutex_unlock(&m->mu);
     c->rax = 0;
 }
@@ -841,29 +962,129 @@ static void w_msvcp_Cnd_init_in_situ(CPU64 *c, void *ud) {
 }
 static void w_msvcp_Cnd_destroy_in_situ(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx) {
-        MsvcpCnd *cv = (MsvcpCnd *)(uintptr_t)R64(c->rcx);
-        if (cv && cv->inited) { pthread_cond_destroy(&cv->cv); free(cv); W64(c->rcx, 0); }
+    if (!c->rcx) return;
+    uint64_t p = R64(c->rcx);
+    if (p >= 0x10000ULL) {
+        MsvcpCnd *cv = (MsvcpCnd *)(uintptr_t)p;
+        if (cv->inited) { pthread_cond_destroy(&cv->cv); free(cv); W64(c->rcx, 0); }
+        return;
     }
+    uint32_t b = msvcp_ht_idx(c->rcx);
+    pthread_mutex_lock(&g_msvcp_ht_mu);
+    for (MsvcpCnd **pp = &g_msvcp_cnd_ht[b]; *pp; pp = &(*pp)->next) {
+        if ((*pp)->addr == c->rcx) {
+            MsvcpCnd *cv = *pp;
+            *pp = cv->next;
+            pthread_mutex_unlock(&g_msvcp_ht_mu);
+            pthread_cond_destroy(&cv->cv);
+            free(cv);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_msvcp_ht_mu);
 }
 static void w_msvcp_Cnd_wait(CPU64 *c, void *ud) {
     (void)ud;
-    MsvcpCnd *cv = c->rcx ? (MsvcpCnd *)(uintptr_t)R64(c->rcx) : NULL;
-    MsvcpMtx *m  = c->rdx ? (MsvcpMtx *)(uintptr_t)R64(c->rdx) : NULL;
+    MsvcpCnd *cv = get_msvcp_cnd(c->rcx);
+    MsvcpMtx *m  = get_msvcp_mtx(c->rdx);
     if (cv && cv->inited && m && m->inited) pthread_cond_wait(&cv->cv, &m->mu);
     c->rax = 0;
 }
+static void w_Cnd_timedwait(CPU64 *c, void *ud) {
+    (void)ud;
+    MsvcpCnd *cv = get_msvcp_cnd(c->rcx);
+    MsvcpMtx *m  = get_msvcp_mtx(c->rdx);
+    if (!cv || !m) { c->rax = 4; return; } /* _Thrd_error */
+    if (!c->r8) {
+        c->rax = (pthread_cond_wait(&cv->cv, &m->mu) == 0) ? 0 : 4;
+        return;
+    }
+    struct timespec ts = { (time_t)R64(c->r8), (long)(int32_t)R32(c->r8 + 8) };
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += ts.tv_nsec / 1000000000L; ts.tv_nsec %= 1000000000L; }
+    else if (ts.tv_nsec < 0) { ts.tv_sec--; ts.tv_nsec += 1000000000L; }
+    if (ts.tv_sec < 0) { c->rax = 2; return; }
+    int rc = pthread_cond_timedwait(&cv->cv, &m->mu, &ts);
+    c->rax = (rc == 0) ? 0 : ((rc == ETIMEDOUT) ? 2 /* _Thrd_timedout */ : 4 /* _Thrd_error */);
+}
 static void w_msvcp_Cnd_signal(CPU64 *c, void *ud) {
     (void)ud;
-    MsvcpCnd *cv = c->rcx ? (MsvcpCnd *)(uintptr_t)R64(c->rcx) : NULL;
+    MsvcpCnd *cv = get_msvcp_cnd(c->rcx);
     if (cv && cv->inited) pthread_cond_signal(&cv->cv);
     c->rax = 0;
 }
 static void w_msvcp_Cnd_broadcast(CPU64 *c, void *ud) {
     (void)ud;
-    MsvcpCnd *cv = c->rcx ? (MsvcpCnd *)(uintptr_t)R64(c->rcx) : NULL;
+    MsvcpCnd *cv = get_msvcp_cnd(c->rcx);
     if (cv && cv->inited) pthread_cond_broadcast(&cv->cv);
     c->rax = 0;
+}
+typedef struct {
+    pthread_t tid;
+    uint64_t  fn;
+    uint64_t  arg;
+    int       res;
+    int       finished;
+    int       detached;
+    int       joined;
+} MsvcpThrd;
+static pthread_mutex_t g_msvcp_thrd_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *msvcp_thrd_tramp(void *p) {
+    MsvcpThrd *t = (MsvcpThrd *)p;
+    CPU64 cpu;
+    rt_init_thread_cpu(&cpu, 4 * 1024 * 1024);
+    size_t attached = win32_guest_thread_attach(&cpu);
+    int r = (int)rt_invoke_win64(&cpu, t->fn, t->arg, 0, 0, 0, 0, 0);
+    win32_guest_thread_detach(&cpu, attached);
+    rt_destroy_thread_cpu(&cpu);
+    pthread_mutex_lock(&g_msvcp_thrd_mu);
+    t->res = r;
+    t->finished = 1;
+    int drop = t->detached;
+    pthread_mutex_unlock(&g_msvcp_thrd_mu);
+    if (drop) free(t);
+    return NULL;
+}
+static void w_msvcp_Thrd_start(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx) { c->rax = 4; return; } /* _Thrd_error */
+    MsvcpThrd *t = (MsvcpThrd *)calloc(1, sizeof(MsvcpThrd));
+    if (!t) { c->rax = 4; return; }
+    t->fn = c->rdx;
+    t->arg = c->r8;
+    if (pthread_create(&t->tid, NULL, msvcp_thrd_tramp, t) != 0) { free(t); c->rax = 4; return; }
+    uint64_t ostid = 0;
+    pthread_threadid_np(t->tid, &ostid);
+    W64(c->rcx + 0, (uint64_t)(uintptr_t)t);
+    W32(c->rcx + 8, (uint32_t)ostid);
+    c->rax = 0; /* _Thrd_success */
+}
+static void w_msvcp_Thrd_detach(CPU64 *c, void *ud) {
+    (void)ud;
+    MsvcpThrd *t = c->rcx ? (MsvcpThrd *)(uintptr_t)R64(c->rcx) : NULL;
+    if (!t) { c->rax = 4; return; }
+    pthread_mutex_lock(&g_msvcp_thrd_mu);
+    if (t->detached || t->joined) { pthread_mutex_unlock(&g_msvcp_thrd_mu); c->rax = 4; return; }
+    t->detached = 1;
+    pthread_t tid = t->tid;
+    int drop = t->finished;
+    pthread_mutex_unlock(&g_msvcp_thrd_mu);
+    int rc = pthread_detach(tid);
+    if (drop) free(t);
+    c->rax = (rc == 0) ? 0 : 4;
+}
+static void w_msvcp_Thrd_join(CPU64 *c, void *ud) {
+    (void)ud;
+    MsvcpThrd *t = c->rcx ? (MsvcpThrd *)(uintptr_t)R64(c->rcx) : NULL;
+    if (!t) { c->rax = 4; return; }
+    pthread_mutex_lock(&g_msvcp_thrd_mu);
+    if (t->detached || t->joined) { pthread_mutex_unlock(&g_msvcp_thrd_mu); c->rax = 4; return; }
+    t->joined = 1;
+    pthread_t tid = t->tid;
+    pthread_mutex_unlock(&g_msvcp_thrd_mu);
+    int rc = pthread_join(tid, NULL);
+    if (rc == 0 && c->rdx) W32(c->rdx, (uint32_t)t->res);
+    free(t);
+    c->rax = (rc == 0) ? 0 : 4;
 }
 static void w_msvcp_Thrd_id(CPU64 *c, void *ud) {
     (void)ud;
@@ -1888,7 +2109,16 @@ static uint64_t w_alloc_pages(uint64_t hint, size_t sz) {
 
 static void w_VirtualAlloc2(CPU64 *c, void *ud) {
     (void)ud;
-    c->rax = w_alloc_pages(c->rdx, (size_t)c->r8);
+    void *sud = NULL;
+    RTShimFn fn = rt_find_shim("VirtualAlloc", &sud);
+    if (!fn) { c->rax = 0; return; }
+    CPU64 tmp = {0};
+    tmp.rcx = c->rdx;
+    tmp.rdx = c->r8;
+    tmp.r8  = c->r9;
+    tmp.r9  = win64_arg_i(c, 4);
+    fn(&tmp, sud);
+    c->rax = tmp.rax;
 }
 
 static void w_VirtualAllocFromApp(CPU64 *c, void *ud) {
@@ -1896,29 +2126,41 @@ static void w_VirtualAllocFromApp(CPU64 *c, void *ud) {
     c->rax = w_alloc_pages(c->rcx, (size_t)c->rdx);
 }
 
-typedef struct { uint64_t magic; size_t size; } WCompatMapping;
-#define W_COMPAT_MAP_MAGIC 0x574D415032303236ULL
-
 static void w_CreateFileMapping2(CPU64 *c, void *ud) {
     (void)ud;
+    void *sud = NULL;
+    RTShimFn fn = rt_find_shim("CreateFileMappingW", &sud);
+    if (!fn) { c->rax = 0; return; }
     uint64_t max_sz = win64_arg_i(c, 5);
-    WCompatMapping *m = (WCompatMapping *)calloc(1, sizeof(WCompatMapping));
-    if (!m) { c->rax = 0; return; }
-    m->magic = W_COMPAT_MAP_MAGIC;
-    m->size = max_sz ? (size_t)max_sz : 65536U;
-    c->rax = (uint64_t)(uintptr_t)m;
+    uint64_t stk[6] = {0};
+    stk[5] = (uint32_t)max_sz;
+    CPU64 tmp = {0};
+    tmp.rsp = (uint64_t)(uintptr_t)stk;
+    tmp.rcx = c->rcx;
+    tmp.rdx = c->rdx;
+    tmp.r8  = (uint32_t)c->r9 | (uint32_t)win64_arg_i(c, 4);
+    tmp.r9  = (uint32_t)(max_sz >> 32);
+    fn(&tmp, sud);
+    c->rax = tmp.rax;
 }
 
 static void w_MapViewOfFile3(CPU64 *c, void *ud) {
     (void)ud;
-    uint64_t hmap = c->rcx;
-    uint64_t base_hint = c->r8;
-    size_t view_sz = (size_t)win64_arg_i(c, 4);
-    if (view_sz == 0 && hmap > 0x10000ULL) {
-        WCompatMapping *m = (WCompatMapping *)(uintptr_t)hmap;
-        if (m->magic == W_COMPAT_MAP_MAGIC) view_sz = m->size;
-    }
-    c->rax = w_alloc_pages(base_hint, view_sz ? view_sz : 65536U);
+    void *sud = NULL;
+    RTShimFn fn = rt_find_shim("MapViewOfFile", &sud);
+    if (!fn) { c->rax = 0; return; }
+    uint64_t off = c->r9;
+    uint32_t prot = (uint32_t)win64_arg_i(c, 6);
+    uint64_t stk[6] = {0};
+    stk[5] = win64_arg_i(c, 4);
+    CPU64 tmp = {0};
+    tmp.rsp = (uint64_t)(uintptr_t)stk;
+    tmp.rcx = c->rcx;
+    tmp.rdx = (prot & 0xCCU) ? 0x06U : 0x04U; /* FILE_MAP_READ | optional FILE_MAP_WRITE */
+    tmp.r8  = (uint32_t)(off >> 32);
+    tmp.r9  = (uint32_t)off;
+    fn(&tmp, sud);
+    c->rax = tmp.rax;
 }
 
 static void w_GetCurrentProcessorNumberEx(CPU64 *c, void *ud) {
@@ -2326,13 +2568,6 @@ static void w_std_atomic_notify_all(CPU64 *c, void *ud) {
     pthread_cond_broadcast(&b->cv);
     pthread_mutex_unlock(&b->mu);
     c->rax = 0;
-}
-
-static void w_Cnd_timedwait(CPU64 *c, void *ud) {
-    (void)ud;
-    struct timespec ts = {0, 1000000L};
-    nanosleep(&ts, NULL);
-    c->rax = 2; /* _Thrd_timedout */
 }
 
 static void w_Thrd_yield(CPU64 *c, void *ud) {
@@ -2757,9 +2992,10 @@ static void w_std_Execute_once(CPU64 *c, void *ud) {
     if (slot >= 0) g_std_once_active[slot] = flag_va;
     pthread_mutex_unlock(&g_std_once_mu);
     uint64_t ctx_out = 0;
-    if (cb_va) rt_invoke_win64(c, cb_va, flag_va, pv, (uint64_t)(uintptr_t)&ctx_out, 0, 0, 0);
+    uint64_t ok = 1;
+    if (cb_va) ok = rt_invoke_win64(c, cb_va, flag_va, pv, (uint64_t)(uintptr_t)&ctx_out, 0, 0, 0);
     pthread_mutex_lock(&g_std_once_mu);
-    __atomic_store_n((uint64_t *)(uintptr_t)flag_va, 1ULL, __ATOMIC_RELEASE);
+    if (ok) __atomic_store_n((uint64_t *)(uintptr_t)flag_va, 1ULL, __ATOMIC_RELEASE);
     if (slot >= 0) {
         for (int i = 0; i < g_std_once_n; i++) {
             if (g_std_once_active[i] == flag_va) { g_std_once_active[i] = g_std_once_active[--g_std_once_n]; break; }
@@ -2767,7 +3003,7 @@ static void w_std_Execute_once(CPU64 *c, void *ud) {
     }
     pthread_cond_broadcast(&g_std_once_cv);
     pthread_mutex_unlock(&g_std_once_mu);
-    c->rax = 1;
+    c->rax = ok ? 1 : 0;
 }
 
 static void w_ExceptionPtrCreate(CPU64 *c, void *ud) {
@@ -2931,7 +3167,7 @@ void rt_register_win32_compat(void) {
     REG("K32QueryWorkingSetEx", w_c_ret0); REG("Wow64GetThreadContext", w_c_ret0);
     REG("RtlAddFunctionTable", w_c_ret1); REG("RtlDeleteFunctionTable", w_c_ret1);
     REG("RegisterWaitForSingleObject", w_c_ret0); REG("UnregisterWait", w_c_ret1); REG("UnregisterWaitEx", w_c_ret1);
-    REG("SignalObjectAndWait", w_c_ret0); REG("SetProcessShutdownParameters", w_c_ret1);
+    REG("SignalObjectAndWait", w_SignalObjectAndWait); REG("SetProcessShutdownParameters", w_c_ret1);
     /* Console & Serial */
     REG("FillConsoleOutputAttribute", w_c_ret1); REG("FillConsoleOutputCharacterW", w_c_ret1);
     REG("GetConsoleCursorInfo", w_c_ret0); REG("SetConsoleCursorInfo", w_c_ret1);
@@ -3164,7 +3400,7 @@ void rt_register_win32_compat(void) {
     REG("_Cnd_wait", w_msvcp_Cnd_wait); REG("_Cnd_signal", w_msvcp_Cnd_signal);
     REG("_Cnd_broadcast", w_msvcp_Cnd_broadcast); REG("_Cnd_do_broadcast_at_thread_exit", w_c_ret0);
     REG("_Thrd_id", w_msvcp_Thrd_id); REG("_Thrd_sleep", w_msvcp_Thrd_sleep);
-    REG("_Thrd_detach", w_c_ret0); REG("_Thrd_join", w_c_ret0);
+    REG("_Thrd_detach", w_msvcp_Thrd_detach); REG("_Thrd_join", w_msvcp_Thrd_join);
     REG("_Query_perf_counter", w_msvcp_Query_perf_counter);
     REG("_Query_perf_frequency", w_msvcp_Query_perf_freq);
     REG("_Xtime_get_ticks", w_msvcp_Xtime_get_ticks);
@@ -3366,7 +3602,7 @@ void rt_register_win32_compat(void) {
     REG("DeleteFiber", w_DeleteFiber);
     REG("ConvertFiberToThread", w_ConvertFiberToThread);
     REG("GetQueuedCompletionStatusEx", w_GetQueuedCompletionStatusEx);
-    REG("GetOverlappedResultEx", w_c_ret1);
+    REG("GetOverlappedResultEx", w_GetOverlappedResultEx);
 
     /* Modern MSVC C++17/20 Concurrency & std::atomic::wait */
     REG("__std_atomic_wait_direct", w_std_atomic_wait);
@@ -3376,7 +3612,7 @@ void rt_register_win32_compat(void) {
     REG("__std_atomic_notify_all_direct", w_std_atomic_notify_all);
     REG("__std_atomic_notify_all_indirect", w_std_atomic_notify_all);
     REG("_Cnd_timedwait", w_Cnd_timedwait);
-    REG("_Thrd_start", w_c_ret0);
+    REG("_Thrd_start", w_msvcp_Thrd_start);
     REG("_Thrd_hardware_concurrency", w_GetActiveProcessorCount);
     REG("_Thrd_yield", w_Thrd_yield);
     REG("__std_tzdb_get_time_zones", w_c_ret0);

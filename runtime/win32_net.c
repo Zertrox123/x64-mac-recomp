@@ -608,7 +608,7 @@ static void w_wsa_getnameinfo(CPU64 *c, void *ud) {
     char *serv = (char *)(uintptr_t)win64_arg_i(c, 4);
     uint32_t svlen = (uint32_t)win64_arg_i(c, 5);
     int flags = (int)win64_arg_i(c, 6);
-    int r = getnameinfo((const struct sockaddr *)&ss, (socklen_t)slen,
+    int r = getnameinfo((const struct sockaddr *)&ss, sa_exact_len(&ss, slen),
                         host, (socklen_t)hlen, serv, (socklen_t)svlen, flags);
     c->rax = (uint64_t)(int64_t)r;
 }
@@ -901,7 +901,7 @@ static void w_wsa_getnameinfo_w(CPU64 *c, void *ud) {
     uint64_t serv_va = win64_arg_i(c, 4), serv_cap = win64_arg_i(c, 5);
     int flags = (int)win64_arg_i(c, 6);
     char host_u8[512], serv_u8[128];
-    int r = getnameinfo((struct sockaddr *)&ss, (socklen_t)sl,
+    int r = getnameinfo((struct sockaddr *)&ss, sa_exact_len(&ss, sl),
                         host_va ? host_u8 : NULL, host_va ? sizeof(host_u8) : 0,
                         serv_va ? serv_u8 : NULL, serv_va ? sizeof(serv_u8) : 0, flags);
     if (r != 0) { g_wsa_err = 11001; c->rax = 11001; return; }
@@ -1601,6 +1601,108 @@ static void w_WinHttpQueryHeaders(CPU64 *c, void *ud) {
     }
     free(val);
 }
+static int uc_set_wfield(uint64_t uc, size_t ptr_off, size_t len_off,
+                         uint64_t url_va, const uint16_t *w, size_t start, size_t len) {
+    uint64_t dst = R64(uc + ptr_off);
+    uint32_t cap = R32(uc + len_off);
+    if (!cap) return 1;
+    if (!dst) {
+        W64(uc + ptr_off, len ? (url_va + start * 2ULL) : 0);
+        W32(uc + len_off, (uint32_t)len);
+        return 1;
+    }
+    if (len >= cap) { win32_set_last_error(122U /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
+    if (len) memcpy((void *)(uintptr_t)dst, w + start, len * 2ULL);
+    W16(dst + len * 2ULL, 0);
+    W32(uc + len_off, (uint32_t)len);
+    return 1;
+}
+static int uc_ieq_w(const uint16_t *w, size_t len, const char *lit) {
+    size_t n = strlen(lit);
+    if (len != n) return 0;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t ch = w[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (uint16_t)(ch + 32);
+        if (ch != (uint16_t)(uint8_t)lit[i]) return 0;
+    }
+    return 1;
+}
+/* Win64 URL_COMPONENTSW: size@0, scheme@8/16/nScheme@20, host@24/32/nPort@36,
+ * user@40/48, pass@56/64, path@72/80, extra@88/96 (total 104 bytes). */
+static void w_WinHttpCrackUrl(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t url_va = c->rcx, uc = c->r9;
+    uint32_t url_len = (uint32_t)c->rdx;
+    if (!url_va || !uc || R32(uc) < 104U) { win32_set_last_error(87U); c->rax = 0; return; }
+    const uint16_t *w = (const uint16_t *)(uintptr_t)url_va;
+    size_t ulen = url_len;
+    if (ulen == 0) { while (w[ulen]) ulen++; }
+    size_t sep = ulen;
+    for (size_t i = 0; i + 2 < ulen; i++) {
+        if (w[i] == ':' && w[i + 1] == '/' && w[i + 2] == '/') { sep = i; break; }
+    }
+    if (sep == 0 || sep == ulen) { win32_set_last_error(12006U /* UNRECOGNIZED_SCHEME */); c->rax = 0; return; }
+    int32_t scheme = -1;
+    uint16_t port = 0;
+    if (uc_ieq_w(w, sep, "http"))       { scheme = 1; port = 80; }
+    else if (uc_ieq_w(w, sep, "https")) { scheme = 2; port = 443; }
+    else if (uc_ieq_w(w, sep, "ftp"))   { scheme = 3; port = 21; }
+    size_t auth_s = sep + 3, auth_e = ulen;
+    for (size_t i = auth_s; i < ulen; i++) {
+        if (w[i] == '/' || w[i] == '?' || w[i] == '#') { auth_e = i; break; }
+    }
+    size_t at_pos = auth_e;
+    for (size_t i = auth_s; i < auth_e; i++) {
+        if (w[i] == '@') { at_pos = i; break; }
+    }
+    size_t user_s = 0, user_l = 0, pass_s = 0, pass_l = 0, host_s = auth_s;
+    if (at_pos < auth_e) {
+        size_t colon = at_pos;
+        for (size_t i = auth_s; i < at_pos; i++) {
+            if (w[i] == ':') { colon = i; break; }
+        }
+        user_s = auth_s; user_l = colon - auth_s;
+        if (colon < at_pos) { pass_s = colon + 1; pass_l = at_pos - pass_s; }
+        host_s = at_pos + 1;
+    }
+    size_t host_e = auth_e, port_s = auth_e;
+    if (host_s < auth_e && w[host_s] == '[') {
+        size_t rb = host_s + 1;
+        while (rb < auth_e && w[rb] != ']') rb++;
+        if (rb < auth_e) {
+            host_e = rb + 1;
+            if (host_e < auth_e && w[host_e] == ':') port_s = host_e + 1;
+        }
+    } else {
+        for (size_t i = host_s; i < auth_e; i++) {
+            if (w[i] == ':') { host_e = i; port_s = i + 1; break; }
+        }
+    }
+    if (port_s < auth_e) {
+        uint32_t pv = 0;
+        int ok = 1;
+        for (size_t i = port_s; i < auth_e; i++) {
+            if (w[i] < '0' || w[i] > '9') { ok = 0; break; }
+            pv = pv * 10U + (uint32_t)(w[i] - '0');
+            if (pv > 65535U) { ok = 0; break; }
+        }
+        if (ok && pv > 0) port = (uint16_t)pv;
+    }
+    size_t path_s = auth_e, path_e = ulen;
+    for (size_t i = path_s; i < ulen; i++) {
+        if (w[i] == '?' || w[i] == '#') { path_e = i; break; }
+    }
+    W32(uc + 20, (uint32_t)scheme);
+    W16(uc + 36, port);
+    int ok = uc_set_wfield(uc, 8, 16, url_va, w, 0, sep)
+          && uc_set_wfield(uc, 24, 32, url_va, w, host_s, host_e - host_s)
+          && uc_set_wfield(uc, 40, 48, url_va, w, user_s, user_l)
+          && uc_set_wfield(uc, 56, 64, url_va, w, pass_s, pass_l)
+          && uc_set_wfield(uc, 72, 80, url_va, w, path_s, path_e - path_s)
+          && uc_set_wfield(uc, 88, 96, url_va, w, path_e, ulen - path_e);
+    if (ok) win32_set_last_error(0);
+    c->rax = (uint64_t)ok;
+}
 static void w_WinHttpCloseHandle(CPU64 *c, void *ud) {
     (void)ud;
     WinHttp *w = (WinHttp *)(uintptr_t)c->rcx;
@@ -1726,7 +1828,7 @@ void rt_register_win32_net(void) {
     REG("DhcpCApiInitialize", w_net_ret0); REG("DhcpRequestParams", w_net_ret_err2);
     REG("WinHttpOpen", w_WinHttpOpen); REG("WinHttpConnect", w_WinHttpConnect); REG("WinHttpOpenRequest", w_WinHttpOpenRequest);
     REG("WinHttpSendRequest", w_WinHttpSendRequest); REG("WinHttpReceiveResponse", w_WinHttpReceiveResponse);
-    REG("WinHttpQueryHeaders", w_WinHttpQueryHeaders); REG("WinHttpCrackUrl", w_net_ret0); REG("WinHttpCloseHandle", w_WinHttpCloseHandle);
+    REG("WinHttpQueryHeaders", w_WinHttpQueryHeaders); REG("WinHttpCrackUrl", w_WinHttpCrackUrl); REG("WinHttpCloseHandle", w_WinHttpCloseHandle);
     REG("WinHttpAddRequestHeaders", w_WinHttpAddRequestHeaders); REG("WinHttpReadData", w_WinHttpReadData);
     REG("WinHttpQueryDataAvailable", w_WinHttpQueryDataAvailable); REG("WinHttpSetOption", w_WinHttpSetOption);
     REG("WinHttpWriteData", w_WinHttpWriteData); REG("WinHttpSetTimeouts", w_WinHttpSetTimeouts);

@@ -14,7 +14,7 @@
 #define SEH_CONTEXT_SIZE          1232U
 #define SEH_MAX_VEH               32
 #define SEH_MAX_RAISE_DEPTH       8
-#define SEH_MAX_WALK_DEPTH        64
+#define SEH_MAX_WALK_DEPTH        256
 #define SEH_UNW_FLAG_EHANDLER     1U
 #define SEH_UNW_FLAG_UHANDLER     2U
 #define SEH_UNW_FLAG_CHAININFO    4U
@@ -303,9 +303,9 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
     for (int depth = 0; depth < SEH_MAX_WALK_DEPTH; depth++) {
         uint64_t cur_rip = R64(ctx_va + 0xF8);
         if (cur_rip < 0x10000ULL) break;
-        uint64_t img_base = 0, lookup_pc = cur_rip;
+        uint64_t img_base = 0, lookup_pc = (depth > 0) ? (cur_rip - 1ULL) : cur_rip;
         uint64_t rf = seh_lookup_pdata(lookup_pc, &img_base);
-        if (!rf) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
+        if (!rf && depth == 0) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
         if (!rf) {
             uint64_t sp = R64(ctx_va + 0x98);
             if (sp < 0x10000ULL) break;
@@ -526,9 +526,9 @@ static int seh_dispatch(CPU64 *c, uint8_t *exc_rec, const uint8_t *ctx_buf) {
     for (int depth = 0; depth < SEH_MAX_WALK_DEPTH; depth++) {
         uint64_t cur_rip = R64((uint64_t)(uintptr_t)walk_ctx + 0xF8);
         if (cur_rip < 0x10000ULL) break;
-        uint64_t img_base = 0, lookup_pc = cur_rip;
+        uint64_t img_base = 0, lookup_pc = (depth > 0) ? (cur_rip - 1ULL) : cur_rip;
         uint64_t rf = seh_lookup_pdata(lookup_pc, &img_base);
-        if (!rf) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
+        if (!rf && depth == 0) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
         if (!rf) {
             uint64_t sp = R64((uint64_t)(uintptr_t)walk_ctx + 0x98);
             if (sp < 0x10000ULL) break;
@@ -589,9 +589,13 @@ static int seh_return_follows_call(uint64_t ret_va, uint64_t fn_va) {
 
 /* Unwind the faulting function itself. The exact guest pc is unknown (lifted code does not track it), so each
  * .pdata range of the function is tried as if its prologue had run; the return address tells which one fits. */
-static int seh_unwind_leaf(uint64_t fn_va, uint64_t ctx_va) {
+static int seh_unwind_leaf(uint64_t fn_va, uint64_t ctx_va,
+                           uint64_t *out_base, uint64_t *out_rf, uint64_t *out_ctrl_pc) {
     uint64_t base = 0;
     uint64_t rf = seh_lookup_pdata(fn_va, &base);
+    if (out_base) *out_base = base;
+    if (out_rf) *out_rf = 0;
+    if (out_ctrl_pc) *out_ctrl_pc = 0;
     if (!rf) {
         uint64_t sp = R64(ctx_va + 0x98);
         if (!seh_return_follows_call(R64(sp), fn_va)) return 0;
@@ -607,8 +611,13 @@ static int seh_unwind_leaf(uint64_t fn_va, uint64_t ctx_va) {
     memcpy(saved, (const void *)(uintptr_t)ctx_va, sizeof(saved));
     for (uint64_t e = rf; e < tbl_end && e < rf + 32 * 12ULL; e += 12) {
         if (seh_root_fn_addr(m, base, e) != fn_va) continue;
-        seh_virtual_unwind_step(m, 0, base, base + R32(e + 4) - 1ULL, e, ctx_va, NULL, NULL);
-        if (seh_return_follows_call(R64(ctx_va + 0xF8), fn_va)) return 1;
+        uint64_t ctrl_pc = base + R32(e + 4) - 1ULL;
+        seh_virtual_unwind_step(m, 0, base, ctrl_pc, e, ctx_va, NULL, NULL);
+        if (seh_return_follows_call(R64(ctx_va + 0xF8), fn_va)) {
+            if (out_rf) *out_rf = e;
+            if (out_ctrl_pc) *out_ctrl_pc = ctrl_pc;
+            return 1;
+        }
         memcpy((void *)(uintptr_t)ctx_va, saved, sizeof(saved));
     }
     return 0;
@@ -618,7 +627,7 @@ static int seh_unwind_leaf(uint64_t fn_va, uint64_t ctx_va) {
  * exception the program can catch (Boehm's marker relies on it while threads and mappings come and go). Does
  * not return when a handler takes it; 1 = retry the access, 0 = not handled. */
 int rt_seh_memory_fault(CPU64 *c, uint64_t fn_va, uint64_t fault_va, int is_write) {
-    uint8_t exc_rec[152], ctx_buf[SEH_CONTEXT_SIZE];
+    uint8_t exc_rec[152], ctx_buf[SEH_CONTEXT_SIZE], next_ctx[SEH_CONTEXT_SIZE];
     CPU64 saved = *c;
     uint64_t ctx_va = (uint64_t)(uintptr_t)ctx_buf;
     memset(exc_rec, 0, sizeof(exc_rec));
@@ -646,9 +655,45 @@ int rt_seh_memory_fault(CPU64 *c, uint64_t fn_va, uint64_t fault_va, int is_writ
             }
         }
     }
-    if (!seh_unwind_leaf(fn_va, ctx_va)) { *c = saved; return 0; }
+    memcpy(next_ctx, ctx_buf, sizeof(next_ctx));
+    uint64_t leaf_base = 0, leaf_rf = 0, leaf_pc = 0;
+    if (!seh_unwind_leaf(fn_va, (uint64_t)(uintptr_t)next_ctx, &leaf_base, &leaf_rf, &leaf_pc)) {
+        *c = saved;
+        return 0;
+    }
     c->rsp = (c->rsp - 0x100ULL) & ~15ULL;
-    int retry = seh_dispatch(c, exc_rec, ctx_buf);
+    if (leaf_rf) {
+        uint64_t hdata = 0, est_frame = 0;
+        memcpy(next_ctx, ctx_buf, sizeof(next_ctx));
+        W64(ctx_va + 0xF8, leaf_pc);
+        uint64_t handler = seh_virtual_unwind_step(
+            seh_find_module(leaf_base), SEH_UNW_FLAG_EHANDLER, leaf_base, leaf_pc, leaf_rf,
+            (uint64_t)(uintptr_t)next_ctx, &hdata, &est_frame
+        );
+        if (handler && rt_is_lifted_code(handler)) {
+            int saved_depth = g_seh_raise_depth;
+            if (g_seh_raise_depth < SEH_MAX_RAISE_DEPTH) {
+                memcpy(g_seh_raise_ctx[g_seh_raise_depth], ctx_buf, SEH_CONTEXT_SIZE);
+                g_seh_raise_exc[g_seh_raise_depth] = (uint64_t)(uintptr_t)exc_rec;
+                g_seh_raise_depth++;
+            }
+            uint64_t hist_tbl[26] = {0};
+            uint64_t disp_ctx[10] = {
+                leaf_pc, leaf_base, leaf_rf, est_frame, 0,
+                ctx_va, handler, hdata, (uint64_t)(uintptr_t)hist_tbl, 0
+            };
+            uint64_t d = rt_invoke_win64(
+                c, handler, (uint64_t)(uintptr_t)exc_rec, est_frame,
+                ctx_va, (uint64_t)(uintptr_t)disp_ctx, 0, 0
+            );
+            g_seh_raise_depth = saved_depth;
+            if ((uint32_t)d == 0U /* ExceptionContinueExecution */) {
+                seh_apply_context(c, ctx_va);
+                return 1;
+            }
+        }
+    }
+    int retry = seh_dispatch(c, exc_rec, next_ctx);
     if (!retry) *c = saved;
     return retry;
 }

@@ -320,7 +320,13 @@ static void w_DisableThreadLibraryCalls(CPU64 *c, void *ud) {
 /* ---- SRWLock, ConditionVariable, InitOnce, SList (lock-free fast lookup) ---- */
 #define SRW_HASH_SIZE 65536U
 #define SRW_HASH_MASK (SRW_HASH_SIZE - 1U)
-typedef struct { uint64_t addr; pthread_mutex_t *mu; } SrwEnt;
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             readers;
+    int             writer;
+} SrwLock;
+typedef struct { uint64_t addr; SrwLock        *srw; } SrwEnt;
 typedef struct { uint64_t addr; pthread_cond_t  *cv; } CvEnt;
 static pthread_mutex_t g_srw_map_mu = PTHREAD_MUTEX_INITIALIZER;
 static SrwEnt  g_srw_ht[SRW_HASH_SIZE];
@@ -333,48 +339,52 @@ static inline uint32_t srw_hash(uint64_t a) {
     return (uint32_t)a & SRW_HASH_MASK;
 }
 
-static pthread_mutex_t *get_srw(uint64_t addr) {
+static SrwLock *srw_alloc(void) {
+    SrwLock *s = (SrwLock *)calloc(1, sizeof(SrwLock));
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_cond_init(&s->cv, NULL);
+    return s;
+}
+static SrwLock *get_srw(uint64_t addr) {
     uint64_t key = addr ? addr : 1ULL;
     uint32_t idx = srw_hash(key);
     for (uint32_t probe = 0; probe < 32; probe++) {
         SrwEnt *e = &g_srw_ht[(idx + probe) & SRW_HASH_MASK];
-        pthread_mutex_t *m = __atomic_load_n(&e->mu, __ATOMIC_ACQUIRE);
-        if (!m) break;
-        if (e->addr == key) return m;
+        SrwLock *s = __atomic_load_n(&e->srw, __ATOMIC_ACQUIRE);
+        if (!s) break;
+        if (e->addr == key) return s;
     }
     pthread_mutex_lock(&g_srw_map_mu);
     for (uint32_t probe = 0; probe < 32; probe++) {
         SrwEnt *e = &g_srw_ht[(idx + probe) & SRW_HASH_MASK];
-        if (!e->mu) {
-            pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
-            pthread_mutex_init(m, NULL);
+        if (!e->srw) {
+            SrwLock *s = srw_alloc();
             e->addr = key;
-            __atomic_store_n(&e->mu, m, __ATOMIC_RELEASE);
+            __atomic_store_n(&e->srw, s, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&g_srw_map_mu);
-            return m;
+            return s;
         }
         if (e->addr == key) {
-            pthread_mutex_t *m = e->mu;
+            SrwLock *s = e->srw;
             pthread_mutex_unlock(&g_srw_map_mu);
-            return m;
+            return s;
         }
     }
     for (size_t i = 0; i < g_srw_ov_n; i++) {
         if (g_srw_ov[i].addr == key) {
-            pthread_mutex_t *m = g_srw_ov[i].mu;
+            SrwLock *s = g_srw_ov[i].srw;
             pthread_mutex_unlock(&g_srw_map_mu);
-            return m;
+            return s;
         }
     }
     if (g_srw_ov_n == g_srw_ov_cap) {
         g_srw_ov_cap = g_srw_ov_cap ? g_srw_ov_cap * 2 : 64;
         g_srw_ov = (SrwEnt *)realloc(g_srw_ov, g_srw_ov_cap * sizeof(SrwEnt));
     }
-    pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
-    pthread_mutex_init(m, NULL);
-    g_srw_ov[g_srw_ov_n].addr = key; g_srw_ov[g_srw_ov_n].mu = m; g_srw_ov_n++;
+    SrwLock *s = srw_alloc();
+    g_srw_ov[g_srw_ov_n].addr = key; g_srw_ov[g_srw_ov_n].srw = s; g_srw_ov_n++;
     pthread_mutex_unlock(&g_srw_map_mu);
-    return m;
+    return s;
 }
 static pthread_cond_t *get_cv(uint64_t addr) {
     uint64_t key = addr ? addr : 1ULL;
@@ -421,11 +431,56 @@ static pthread_cond_t *get_cv(uint64_t addr) {
 }
 
 static void w_InitializeSRWLock(CPU64 *c, void *ud)          { (void)ud; if (c->rcx) W64(c->rcx, 0); get_srw(c->rcx); }
-static void w_AcquireSRWLockExclusive(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_lock(get_srw(c->rcx)); }
-static void w_TryAcquireSRWLockExclusive(CPU64 *c, void *ud) { (void)ud; c->rax = (pthread_mutex_trylock(get_srw(c->rcx)) == 0) ? 1 : 0; }
-static void w_ReleaseSRWLockExclusive(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_unlock(get_srw(c->rcx)); }
-static void w_AcquireSRWLockShared(CPU64 *c, void *ud)       { (void)ud; pthread_mutex_lock(get_srw(c->rcx)); }
-static void w_ReleaseSRWLockShared(CPU64 *c, void *ud)       { (void)ud; pthread_mutex_unlock(get_srw(c->rcx)); }
+static void w_AcquireSRWLockExclusive(CPU64 *c, void *ud) {
+    (void)ud;
+    SrwLock *s = get_srw(c->rcx);
+    pthread_mutex_lock(&s->mu);
+    while (s->writer || s->readers > 0) pthread_cond_wait(&s->cv, &s->mu);
+    s->writer = 1;
+    pthread_mutex_unlock(&s->mu);
+}
+static void w_TryAcquireSRWLockExclusive(CPU64 *c, void *ud) {
+    (void)ud;
+    SrwLock *s = get_srw(c->rcx);
+    pthread_mutex_lock(&s->mu);
+    int ok = (!s->writer && s->readers == 0);
+    if (ok) s->writer = 1;
+    pthread_mutex_unlock(&s->mu);
+    c->rax = (uint64_t)ok;
+}
+static void w_ReleaseSRWLockExclusive(CPU64 *c, void *ud) {
+    (void)ud;
+    SrwLock *s = get_srw(c->rcx);
+    pthread_mutex_lock(&s->mu);
+    s->writer = 0;
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+}
+/* Do not block readers behind waiting writers so recursive shared reads never deadlock. */
+static void w_AcquireSRWLockShared(CPU64 *c, void *ud) {
+    (void)ud;
+    SrwLock *s = get_srw(c->rcx);
+    pthread_mutex_lock(&s->mu);
+    while (s->writer) pthread_cond_wait(&s->cv, &s->mu);
+    s->readers++;
+    pthread_mutex_unlock(&s->mu);
+}
+static void w_TryAcquireSRWLockShared(CPU64 *c, void *ud) {
+    (void)ud;
+    SrwLock *s = get_srw(c->rcx);
+    pthread_mutex_lock(&s->mu);
+    int ok = !s->writer;
+    if (ok) s->readers++;
+    pthread_mutex_unlock(&s->mu);
+    c->rax = (uint64_t)ok;
+}
+static void w_ReleaseSRWLockShared(CPU64 *c, void *ud) {
+    (void)ud;
+    SrwLock *s = get_srw(c->rcx);
+    pthread_mutex_lock(&s->mu);
+    if (s->readers > 0 && --s->readers == 0) pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+}
 static void w_InitializeConditionVariable(CPU64 *c, void *ud){ (void)ud; get_cv(c->rcx); }
 static void w_WakeConditionVariable(CPU64 *c, void *ud)      { (void)ud; pthread_cond_signal(get_cv(c->rcx)); }
 static void w_WakeAllConditionVariable(CPU64 *c, void *ud)   { (void)ud; pthread_cond_broadcast(get_cv(c->rcx)); }
@@ -480,7 +535,42 @@ static void sleep_cv_with_mutex(CPU64 *c, pthread_mutex_t *mu) {
 }
 static void w_SleepConditionVariableSRW(CPU64 *c, void *ud) {
     (void)ud;
-    sleep_cv_with_mutex(c, get_srw(c->rdx));
+    SrwLock *s = get_srw(c->rdx);
+    pthread_cond_t *cv = get_cv(c->rcx);
+    uint32_t ms = (uint32_t)c->r8;
+    int shared = (c->r9 & 1ULL) != 0; /* CONDITION_VARIABLE_LOCKMODE_SHARED */
+    pthread_mutex_lock(&s->mu);
+    if (shared) {
+        if (s->readers > 0 && --s->readers == 0) pthread_cond_broadcast(&s->cv);
+    } else {
+        s->writer = 0;
+        pthread_cond_broadcast(&s->cv);
+    }
+    int rc;
+    if (ms == 0xFFFFFFFFU) {
+        rc = pthread_cond_wait(cv, &s->mu);
+    } else {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += (time_t)(ms / 1000U);
+        ts.tv_nsec += (long)(ms % 1000U) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        rc = pthread_cond_timedwait(cv, &s->mu, &ts);
+    }
+    if (shared) {
+        while (s->writer) pthread_cond_wait(&s->cv, &s->mu);
+        s->readers++;
+    } else {
+        while (s->writer || s->readers > 0) pthread_cond_wait(&s->cv, &s->mu);
+        s->writer = 1;
+    }
+    pthread_mutex_unlock(&s->mu);
+    if (rc == 0) {
+        c->rax = 1;
+    } else {
+        if (rc == ETIMEDOUT) win32_set_last_error(1460U /* ERROR_TIMEOUT */);
+        c->rax = 0;
+    }
 }
 static void w_SleepConditionVariableCS(CPU64 *c, void *ud) {
     (void)ud;
@@ -1041,25 +1131,58 @@ static void w_ReadFile(CPU64 *c, void *ud) {
     int fd = (c->rcx == 1) ? STDIN_FILENO : win32_handle_to_fd(c->rcx);
     if (fd < 0) { c->rax = 0; return; }
     uint64_t ov = win64_arg_i(c, 4);
+    uint32_t req = (uint32_t)c->r8;
     ssize_t n;
     if (ov) {
         uint64_t off = (uint64_t)R32(ov + 16) | ((uint64_t)R32(ov + 20) << 32);
-        n = pread(fd, (void *)(uintptr_t)c->rdx, (size_t)(uint32_t)c->r8, (off_t)off);
-        if (n >= 0) { W64(ov + 0, 0); W64(ov + 8, (uint64_t)n); }
+        n = pread(fd, (void *)(uintptr_t)c->rdx, (size_t)req, (off_t)off);
+        uint64_t st = 0;
+        if (n < 0) {
+            st = (errno == EBADF) ? 6U : (errno == EACCES || errno == EPERM) ? 5U : 1117U;
+            win32_set_last_error((uint32_t)st);
+        } else if (n == 0 && req > 0) {
+            st = 0xC0000011ULL; /* STATUS_END_OF_FILE */
+            win32_set_last_error(38U /* ERROR_HANDLE_EOF */);
+        }
+        __atomic_store_n((uint64_t *)(uintptr_t)(ov + 0), st, __ATOMIC_RELEASE);
+        W64(ov + 8, n >= 0 ? (uint64_t)n : 0ULL);
+        uint64_t hev = R64(ov + 24) & ~1ULL;
+        if (hev) {
+            void *sud = NULL;
+            RTShimFn set_ev = rt_find_shim("SetEvent", &sud);
+            if (set_ev) { CPU64 tmp = {0}; tmp.rcx = hev; set_ev(&tmp, sud); }
+        }
     } else {
-        n = read(fd, (void *)(uintptr_t)c->rdx, (size_t)(uint32_t)c->r8);
+        n = read(fd, (void *)(uintptr_t)c->rdx, (size_t)req);
     }
     if (getenv("ELF64_TRACE")) {
         fprintf(stderr, "[fs] read(fd=%d, len=%u, ov=0x%llx) -> %zd\n",
-                fd, (uint32_t)c->r8, (unsigned long long)ov, n);
+                fd, req, (unsigned long long)ov, n);
     }
     if (c->r9) W32(c->r9, n >= 0 ? (uint32_t)n : 0);
     c->rax = (n >= 0) ? 1 : 0;
 }
 static void w_GetOverlappedResult(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rdx && c->r8) W32(c->r8, (uint32_t)R64(c->rdx + 8));
-    c->rax = 1;
+    uint64_t ov = c->rdx, p_bytes = c->r8;
+    int wait = (c->r9 != 0);
+    if (!ov) { win32_set_last_error(87U); c->rax = 0; return; }
+    uint64_t st = __atomic_load_n((uint64_t *)(uintptr_t)ov, __ATOMIC_ACQUIRE);
+    if (st == 0x103ULL /* STATUS_PENDING */) {
+        if (!wait) { win32_set_last_error(996U /* ERROR_IO_INCOMPLETE */); c->rax = 0; return; }
+        uint64_t hev = R64(ov + 24) & ~1ULL;
+        if (hev) {
+            void *sud = NULL;
+            RTShimFn wfs = rt_find_shim("WaitForSingleObject", &sud);
+            if (wfs) { CPU64 tmp = {0}; tmp.rcx = hev; tmp.rdx = 0xFFFFFFFFU; wfs(&tmp, sud); }
+        }
+        st = __atomic_load_n((uint64_t *)(uintptr_t)ov, __ATOMIC_ACQUIRE);
+        if (st == 0x103ULL) { win32_set_last_error(996U); c->rax = 0; return; }
+    }
+    if (p_bytes) W32(p_bytes, (uint32_t)R64(ov + 8));
+    if (st == 0) { c->rax = 1; return; }
+    win32_set_last_error(st == 0xC0000011ULL ? 38U /* ERROR_HANDLE_EOF */ : (uint32_t)st);
+    c->rax = 0;
 }
 static void w_GetFileSizeEx(CPU64 *c, void *ud) {
     (void)ud;
@@ -1467,6 +1590,22 @@ extern void win32_send_size_sync(CPU64 *c, uint64_t hwnd, int w, int h);
 extern void win32_send_move_sync(CPU64 *c, uint64_t hwnd, int x, int y);
 extern void win32_set_raw_mouse_registered(int reg);
 
+static void w_MsgWaitForMultipleObjects(CPU64 *c, void *ud) {
+    (void)ud;
+    if ((uint32_t)c->rcx == 0) {
+        uint32_t ms = (uint32_t)c->r9;
+        if (ms > 0 && ms != 0xFFFFFFFFU) {
+            struct timespec ts = { ms / 1000U, (long)(ms % 1000U) * 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        c->rax = 258; /* WAIT_TIMEOUT */
+        return;
+    }
+    void *sud = NULL;
+    RTShimFn fn = rt_find_shim("WaitForMultipleObjects", &sud);
+    if (!fn) { c->rax = 258; return; }
+    fn(c, sud);
+}
 static void w_GetSystemMetrics(CPU64 *c, void *ud) {
     (void)ud;
     int idx = (int)c->rcx;
@@ -3266,7 +3405,7 @@ void rt_register_win32_extra(void) {
     REG("TryAcquireSRWLockExclusive", w_TryAcquireSRWLockExclusive);
     REG("ReleaseSRWLockExclusive", w_ReleaseSRWLockExclusive);
     REG("AcquireSRWLockShared", w_AcquireSRWLockShared);
-    REG("TryAcquireSRWLockShared", w_TryAcquireSRWLockExclusive);
+    REG("TryAcquireSRWLockShared", w_TryAcquireSRWLockShared);
     REG("ReleaseSRWLockShared", w_ReleaseSRWLockShared);
     REG("InitializeConditionVariable", w_InitializeConditionVariable);
     REG("WakeConditionVariable", w_WakeConditionVariable);
@@ -3559,7 +3698,7 @@ void rt_register_win32_extra(void) {
     REG("GetDCEx", w_ret_1);
     REG("GetWindowLongW", w_GetWindowLongPtr); REG("SetWindowLongW", w_SetWindowLongPtr);
     REG("IsWindow", w_ret_1); REG("IsWindowUnicode", w_ret_0);
-    REG("LoadStringA", w_ret_0); REG("MsgWaitForMultipleObjects", w_ret_0);
+    REG("LoadStringA", w_ret_0); REG("MsgWaitForMultipleObjects", w_MsgWaitForMultipleObjects);
     REG("OffsetRect", w_OffsetRect); REG("SetRect", w_SetRect);
     REG("PostMessageA", w_ret_1); REG("PostMessageW", w_ret_1);
     REG("SetProcessDPIAware", w_ret_1);
