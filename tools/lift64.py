@@ -4285,6 +4285,41 @@ def _lift_pe_chunk_worker(
     return os.path.abspath(cpath), func_meta, direct_refs, ext_refs, local_unimpl
 
 
+_PE_JT_DISP_RE = re.compile(
+    r"\[[^\]]*\+\s*(?:[248]\s*\*\s*[a-z0-9]+|[a-z0-9]+\s*\*\s*[248])\s*\+\s*(0x[0-9a-fA-F]+)\s*\]",
+    re.IGNORECASE,
+)
+_JT_TERMINATORS = ("int3", "ud2", "ret", "retf", "jmp")
+
+
+def _inline_jump_table_cut(insns: List[Insn], base: int) -> Optional[int]:
+    """Index at which a decoded PE function runs into its inline 32-bit RVA jump table, else None.
+
+    MSVC emits a switch's table in .text right after the function's last terminator and nop padding:
+    `mov r, [base + idx*4 + RVA]; add r, base; jmp r`. Decoding straight on turns the table into
+    instructions. The table is where the lookup says it is (base + RVA); everything from the
+    instruction that covers that address is data, provided a terminator (ignoring nops) precedes it."""
+    cut: Optional[int] = None
+    for i, ins in enumerate(insns):
+        if ins.mnemonic not in ("mov", "movsxd", "movzx") or len(ins.ops) != 2 or "rip" in ins.ops[1]:
+            continue
+        m = _PE_JT_DISP_RE.search(ins.ops[1])
+        if not m or not any(
+            n.mnemonic == "jmp" and len(n.ops) == 1 and parse_imm(n.ops[0]) is None for n in insns[i + 1 : i + 6]
+        ):
+            continue
+        jt_va = base + int(m.group(1), 16)
+        idx = next((k for k, n in enumerate(insns) if n.next_addr > jt_va), None)
+        if not idx:  # no instruction reaches the table, or the function starts on it
+            continue
+        prev = idx - 1
+        while prev >= 0 and insns[prev].mnemonic == "nop":
+            prev -= 1
+        if prev >= 0 and insns[prev].mnemonic in _JT_TERMINATORS and (cut is None or idx < cut):
+            cut = idx
+    return cut
+
+
 def _lift_missed_ext_shard(
     mod: dict,
     cpath: str,
@@ -4345,6 +4380,10 @@ def _lift_missed_ext_shard(
                 insns.append(ins)
             if not insns:
                 continue
+            if is_pe:
+                jt_cut = _inline_jump_table_cut(insns, int(mod["base"]))
+                if jt_cut:
+                    insns = insns[:jt_cut]
             # Trim cleanly at the first unreachable padding byte after a terminator unless jumped to.
             fn_end = insns[-1].next_addr
             max_tgt = addr
