@@ -162,9 +162,10 @@ find_main_exe() {
 
 cleanup_app() {
   local bdir="$1" dldir="$2" is_downloaded="$3"
-  [[ "$KEEP_FILES" -eq 1 ]] && return 0
+  if [[ "$KEEP_FILES" -eq 1 ]]; then return 0; fi
   rm -rf "$bdir"
-  [[ "$is_downloaded" -eq 1 ]] && rm -rf "$dldir"
+  if [[ "$is_downloaded" -eq 1 ]]; then rm -rf "$dldir"; fi
+  return 0
 }
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
